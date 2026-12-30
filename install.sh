@@ -468,13 +468,10 @@ def dns():
  print('  Proxy: '+ink('DNS only (nube gris)','1;93'))
  print('  '+ink('REGISTRO NS','1;96')+f'  Nombre: {domain}  →  destino: {ns_host}')
  print('  En NPV usarás: '+ink(domain,'1;92')+' (no el nombre del registro A)')
- if input('\n  Confirmar esta configuración [S/n]: ').strip().lower() in ('n','no'):return
- for i,ip in enumerate(conf['local'],1):print(i,ip)
- i=int(input('Interfaz local, número [1]: ') or 1)
- if i<1 or i>len(conf['local']):raise ValueError
- ip=ipaddress.ip_address(conf['local'][i-1])
+ ip=next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None)
+ if ip is None: ip=ipaddress.ip_address(conf['local'][0])
  default=conf.get('udp',53) if ip.version==4 else 53
- port=int(input(f'Puerto UDP local [{default}]: ') or default)
+ port=default
  if not 1<=port<=65535:raise ValueError
  bind=f'[{ip}]' if ip.version==6 else str(ip)
  path=base/'dns.env'

@@ -439,38 +439,18 @@ def line(k,v):
 def address():
  return conf.get('public') or next((x for x in conf['local'] if ipaddress.ip_address(x).is_global and ':' not in x),'')
 def ports():
- title('Conexiones  /  TCP')
+ title('Puertos de conexión')
  line('Servidor',address() or 'Consulta la IP pública en tu proveedor')
  for k,n in [('ssh','SSH directo'),('proxy','SSH proxy payload'),('tls','SSH TLS'),('vless','VLESS TCP/WSS')]:
   ports=conf[k]
   line(n,ink(ports[-1],'1;32')+(f'   (local {ports[0]})' if len(ports)>1 else ''))
- print('  SSH del panel de este VPS NAT: 188.165.238.212:421')
- print('  SSH directo:',address(),conf['ssh'][-1])
- print('  SSH proxy payload:',address(),conf['proxy'][-1])
- print('  SSH TLS:',address(),conf['tls'][-1])
- print('  En NAT usa los puertos públicos mostrados, no los locales.')
- print('  VLESS con TLS · TCP o WebSocket /vless · sin flow')
- title('Servicios')
- line('Cuentas','En línea' if ctl('is-active','--quiet','nvmenu') else 'Detenido')
- if (base/'dns.env').exists():
-  line('DNSTT','En línea' if ctl('is-active','--quiet','nvdns') else 'Detenido')
-  for x in (base/'dns.env').read_text().splitlines():print('  '+x)
-  print('  Clave pública:',(base/'dns.pub').read_text().strip())
- else:line('DNSTT','Sin configurar · opción 4')
  if conf.get('udp'):line('DNSTT UDP',str(address())+':'+str(conf['udp']))
- title('Identidad del servidor')
- print('  Huella del certificado TLS',flush=True)
- sp.run(['openssl','x509','-in',str(base/'tls.crt'),'-noout','-subject','-dates','-fingerprint','-sha256'])
- sp.run(['ssh-keygen','-lf',str(base/'host.pub')])
+ print('\n  '+ink('Usa el puerto público de cada fila.','1;36'))
 def dns():
- print('''Crea una delegación nueva. Ejemplo para ejemplo.com:
-1. Crea A ns2.ejemplo.com con la IPv4 pública y solo DNS, sin proxy.
-   Con IPv6 pública puedes usar AAAA en su lugar si tus resolutores llegan por IPv6.
-2. Crea NS d2.ejemplo.com → ns2.ejemplo.com. No añadas A o CNAME en d2.
-3. Necesitas UDP 53 público hacia el puerto de escucha. En NAT un puerto alto
-   solo sirve con cliente directo o si el proveedor redirige el 53.
-4. En NPV selecciona dnstt, usa d2.ejemplo.com y la clave pública mostrada.
-   Para SSH usa una cuenta del menú. Configurar aquí no cambia tu zona DNS.''')
+ title('Configurar SlowDNS')
+ print('  '+ink('1','1;96')+'  Crea un registro A para tu NS apuntando a '+address())
+ print('  '+ink('2','1;96')+'  Crea un registro NS delegado hacia ese nombre')
+ print('  '+ink('3','1;96')+'  Usa el dominio y la clave que mostrará el menú')
  domain=input('Subdominio delegado (vacío cancela): ').strip().lower().rstrip('.')
  if not domain:return
  if len(domain)>200 or len(domain.split('.'))<3 or any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in domain.split('.')):raise ValueError('Dominio inválido')

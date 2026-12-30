@@ -448,12 +448,20 @@ def ports():
  print('\n  '+ink('Usa el puerto público de cada fila.','1;36'))
 def dns():
  title('Configurar SlowDNS')
- print('  '+ink('1','1;96')+'  Crea un registro A para tu NS apuntando a '+address())
- print('  '+ink('2','1;96')+'  Crea un registro NS delegado hacia ese nombre')
- print('  '+ink('3','1;96')+'  Usa el dominio y la clave que mostrará el menú')
- domain=input('Subdominio delegado (vacío cancela): ').strip().lower().rstrip('.')
+ ip=address()
+ print('  IP pública detectada: '+ink(ip or 'no detectada','1;92'))
+ print('  Ejemplo: para example.com usa ns2.example.com como servidor NS')
+ domain=input('Subdominio que pondrás en NPV (ej. d2.example.com): ').strip().lower().rstrip('.')
  if not domain:return
  if len(domain)>200 or len(domain.split('.'))<3 or any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in domain.split('.')):raise ValueError('Dominio inválido')
+ parent='.'.join(domain.split('.')[-2:])
+ ns_host=input(f'Host para el registro A (Enter = ns2.{parent}): ').strip().lower().rstrip('.') or f'ns2.{parent}'
+ if '.' not in ns_host:raise ValueError('El host A debe ser un nombre completo')
+ print('\n  '+ink('REGISTRO A','1;96')+f'  Nombre: {ns_host}  →  IPv4: {ip}')
+ print('  Proxy: '+ink('DNS only (nube gris)','1;93'))
+ print('  '+ink('REGISTRO NS','1;96')+f'  Nombre: {domain}  →  destino: {ns_host}')
+ print('  En NPV usarás: '+ink(domain,'1;92')+' (no el nombre del registro A)')
+ if input('\n  Confirmar esta configuración [S/n]: ').strip().lower() in ('n','no'):return
  for i,ip in enumerate(conf['local'],1):print(i,ip)
  i=int(input('Interfaz local, número [1]: ') or 1)
  if i<1 or i>len(conf['local']):raise ValueError

@@ -500,7 +500,7 @@ def dns():
 def updates():
  print('  Comprobando la versión publicada en GitHub...')
  url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
- tmp=pathlib.Path('/tmp/nvmenu-install.sh')
+ tmp=Path('/tmp/nvmenu-install.sh')
  try:
   import urllib.request
   urllib.request.urlretrieve(url,tmp)
@@ -616,10 +616,7 @@ def action(k):
  if k=='2':return accounts()
  if k=='3':return ports()
  if k=='4':return dns()
- if k=='5':
-  if input('  Parar SlowDNS (SI): ')=='SI':ctl('disable','--now','nvdns')
-  return
- if k=='6':return updates()
+ if k=='5':return updates()
  if k!='1':return
  profile=choose()
  if not profile:return
@@ -638,7 +635,7 @@ def action(k):
   print('  Clave pública SlowDNS:',(base/'dns.pub').read_text().strip())
   print('  SlowDNS:',(base/'dns.env').read_text().strip() if (base/'dns.env').exists() else 'Configura la opción 4')
  print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
-options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Detener SlowDNS','6':'Buscar actualizaciones','0':'Salir'}
+options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Buscar actualizaciones','0':'Salir'}
 def memory():
  try:
   with open('/proc/meminfo') as f:
@@ -676,7 +673,7 @@ def render():
  def item(k,n):
   c={'1':'92','4':'93','5':'91','0':'97'}.get(k,'96')
   tag=' '+ink('[','90')+ink(k.rjust(2),'1;'+c)+ink(']','90')+' '
-  return tag+ink(fit(options[k],n-7),'1;91' if k=='5' else '97')
+  return tag+ink(fit(options[k],n-7),'97')
  dnsfile=base/'dns.env'
  dns=dict(line.split('=',1) for line in dnsfile.read_text().splitlines() if '=' in line) if dnsfile.is_file() else {}
  nameserver=dns.get('ZONE','')
@@ -702,12 +699,12 @@ def render():
    row('  RAM  '+ink('█'*filled,'92' if pct<80 else '93')+ink('░'*(n-filled),'90')+ink(txt,'97'))
  if wide:
   print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('SLOWDNS',right)+edge('┤'))
-  for i,j in ((1,4),(2,5),(3,6)):pair(item(str(i),left),item(str(j),right))
+  for i,j in ((1,4),(2,5)):pair(item(str(i),left),item(str(j),right))
   print(edge('├'+'─'*left+'┼'+'─'*right+'┤'))
-  pair(item('0',left),item('0',right))
+  pair(item('3',left),item('0',right))
   print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
  else:
-  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,7))]:
+  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,6))]:
    print(edge('├')+divider(group,inner)+edge('┤'))
    for i in nums:row(item(str(i),inner))
   print(edge('├'+'─'*inner+'┤'))
@@ -718,10 +715,10 @@ if __name__=='__main__':
  while True:
   try:
    render()
-   k=input(ink('  ▸ ','1;96')+ink('Opción [0–6]  ','1;97')).strip()
+   k=input(ink('  ▸ ','1;96')+ink('Opción [0–5]  ','1;97')).strip()
    if not k:continue
    if k=='0':break
-   if k not in options:print('  Selecciona un número del 0 al 6.')
+   if k not in options:print('  Selecciona un número del 0 al 5.')
    else:
     clear(); title(options[k])
     action(k)

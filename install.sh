@@ -16,8 +16,8 @@ compile(g,'gateway.py','exec')
 m=s.split("\ncat > menu.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(m,'menu.py','exec')
 for filename,body,known in [
- ('gateway.py',g,{'51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479'}),
- ('menu.py',m,{'8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
+ ('gateway.py',g,{'7f4ecf8dbac377a93e1c0df3fee92fa3039a05ce0ae721057ea4c0c10603cdc3','c492d8f6a5e7c89dcfc21df5092cd1da7eb69f5188c9982f6424973f0f6bc9d9','51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479'}),
+ ('menu.py',m,{'1972edb09b02dcaa3fda61a80e72b1dfb6aa36d1c71f84690b32f07fb5612bd0','8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
@@ -38,10 +38,21 @@ UPDATE
   echo 'Menú actualizado sin reiniciar los túneles. Ejecuta menu.'
   exit 0
  fi
+ dnsunit=/etc/systemd/system/nvdns.service
+ cp -p "$dnsunit" "$backup/"
+ python3 - "$D/users.db" "$backup/users.db" <<'BACK'
+import sys,sqlite3
+with sqlite3.connect(sys.argv[1]) as src,sqlite3.connect(sys.argv[2]) as dst:src.backup(dst)
+BACK
+ dnsactive=0
+ if systemctl is-active --quiet nvdns;then dnsactive=1;fi
  restore_gateway(){
   trap - ERR
   cp -p "$backup/gateway.py" "$backup/menu.py" "$A/"
+  cp -p "$backup/nvdns.service" "$dnsunit"
+  systemctl daemon-reload
   systemctl restart nvmenu
+  if [[ $dnsactive == 1 ]];then systemctl restart nvdns;fi
   echo 'Se ha restaurado la versión anterior'
   exit 1
  }
@@ -50,7 +61,11 @@ UPDATE
  mv "$A/gateway.next" "$A/gateway.py"
  install -m644 "$T/menu.py" "$A/menu.next"
  mv "$A/menu.next" "$A/menu.py"
+ sed -i '/^ExecStart=\/opt\/nvmenu\/dns /s/ 127\.0\.0\.1:/ 127.0.0.2:/' "$dnsunit"
+ grep -q '^ExecStart=/opt/nvmenu/dns .* 127\.0\.0\.2:' "$dnsunit"
+ systemctl daemon-reload
  systemctl restart nvmenu
+ if [[ $dnsactive == 1 ]];then systemctl restart nvdns;fi
  sleep 3
  systemctl is-active --quiet nvmenu
  python3 - <<'CHECK'
@@ -115,6 +130,9 @@ db.execute("PRAGMA synchronous=NORMAL")
 db.execute("""CREATE TABLE IF NOT EXISTS users(
  name TEXT PRIMARY KEY, salt BLOB, digest BLOB, token TEXT UNIQUE,
  cap INTEGER, expiry INTEGER, used INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)""")
+types={'all':'Todo','ssh':'Solo SSH','dns':'Solo DNS'}
+if 'profile' not in {r[1] for r in db.execute('pragma table_info(users)')}:
+ db.execute("alter table users add column profile TEXT NOT NULL DEFAULT 'all' CHECK(profile IN ('all','ssh','dns'))")
 def lookup(name):
  return db.execute('select * from users where name=?',(name,)).fetchone()
 def status(row):
@@ -124,14 +142,14 @@ def status(row):
  return 'activa'
 def digest(password,salt):
  return hashlib.pbkdf2_hmac('sha256',password.encode(),salt,600000)
-def create(name,password,cap=0,expiry=0):
+def create(name,password,cap=0,expiry=0,profile='all'):
  if not re.fullmatch('[a-z][a-z0-9_-]{1,30}',name) or name=='root':raise ValueError('Usuario no válido')
  if not 10<=len(password)<=128:raise ValueError('Contraseña de 10 a 128 caracteres')
  salt=secrets.token_bytes(16)
- db.execute('insert into users(name,salt,digest,token,cap,expiry) values(?,?,?,?,?,?)',(name,salt,digest(password,salt),str(uuid.uuid4()),cap,expiry))
+ db.execute('insert into users(name,salt,digest,token,cap,expiry,profile) values(?,?,?,?,?,?,?)',(name,salt,digest(password,salt),str(uuid.uuid4()),cap,expiry,profile))
 def valid(u):
  row=lookup(u['name'])
- return status(row)=='activa' and row['token']==u['token'] and row['digest']==u['digest']
+ return status(row)=='activa' and row['token']==u['token'] and row['digest']==u['digest'] and row['profile']==u['profile']
 def debit(u,n):
  # Single event loop, atomic reservation across simultaneous transfers
  row=lookup(u['name'])
@@ -178,7 +196,12 @@ async def tunnel(u,host,port,r,w,vl=False):
   w.close()
 gate=a.Semaphore(2)
 class SSH(asyncssh.SSHServer):
- def connection_made(self,c):self.c=c;self.tries=0
+ def connection_made(self,c):
+  self.c=c;self.tries=0
+  # The DNS daemon alone uses this loopback destination. External SSH and
+  # the fixed proxy/TLS upstream use the regular listener address.
+  self.mode='dns' if c.get_extra_info('sockname')[0]=='127.0.0.2' else 'ssh'
+  if self.mode=='dns' and not ipaddress.ip_address(c.get_extra_info('peername')[0]).is_loopback:c.abort()
  def connection_lost(self,e):active.pop(self.c,None)
  def password_auth_supported(self):return True
  async def validate_password(self,name,pw):
@@ -188,7 +211,7 @@ class SSH(asyncssh.SSHServer):
   u=lookup(name)
   async with gate:
    check=await a.to_thread(digest,pw,u['salt'] if u else bytes(16))
-  if u and hmac.compare_digest(check,u['digest']) and valid(u):
+  if u and hmac.compare_digest(check,u['digest']) and valid(u) and u['profile'] in ('all',self.mode):
    self.u=u
    return True
   return False
@@ -256,7 +279,7 @@ async def vless(r,w):
    if version!=b'\0':return
    ident=str(uuid.UUID(bytes=await take(16)))
    u=db.execute('select * from users where token=?',(ident,)).fetchone()
-   if status(u)!='activa':return
+   if status(u)!='activa' or u['profile']!='all':return
    await take((await take(1))[0])
    if await take(1)!=b'\1':return
    p=int.from_bytes(await take(2),'big');kind=(await take(1))[0]
@@ -425,10 +448,10 @@ def ports():
   line('DNSTT','En línea' if ctl('is-active','--quiet','nvdns') else 'Detenido')
   for x in (base/'dns.env').read_text().splitlines():print('  '+x)
   print('  Clave pública:',(base/'dns.pub').read_text().strip())
- else:line('DNSTT','Sin configurar · opción 10')
+ else:line('DNSTT','Sin configurar · opción 4')
  if conf.get('udp'):line('UDP directo NAT',conf['udp'])
  title('Identidad del servidor')
- print('  TLS · opción 13 para importar un certificado',flush=True)
+ print('  Huella del certificado TLS',flush=True)
  sp.run(['openssl','x509','-in',str(base/'tls.crt'),'-noout','-subject','-dates','-fingerprint','-sha256'])
  sp.run(['ssh-keygen','-lf',str(base/'host.pub')])
 def dns():
@@ -479,6 +502,7 @@ def password():
 def show(u):
  st=status(u)
  print('\n  '+ink(u['name'],'1;37')+'  '+ink(st.upper(),'32' if st=='activa' else '33'))
+ line('Perfil',types[u['profile']])
  cap=u['cap']
  limit=f'{cap/1e9:g} GB' if cap else 'sin límite'
  line('Consumo',f"{u['used']:,} bytes / {limit}")
@@ -509,72 +533,79 @@ def profiles(u):
   print('\n  '+ink(label+' + TLS','1;36')+'\n'+head+'&'+params+'#'+u['name']+'-'+label)
  print('\n  Verifica el destino y el certificado antes de importar.')
  print('  Con certificado propio, configura la confianza en el cliente.')
-def cert():
- import shutil,tempfile
- crt=Path(input('Ruta absoluta del certificado PEM con cadena: ').strip())
- key=Path(input('Ruta absoluta de la clave PEM sin contraseña: ').strip())
- if not all(x.is_absolute() and x.is_file() for x in (crt,key)):raise ValueError('Rutas no válidas')
- ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(crt,key)
- sp.run(['openssl','x509','-in',str(crt),'-noout','-subject','-dates','-checkend','0'],check=True)
- if input('Reinicia los túneles activos. Escribe SI: ')!='SI':return
- backup=Path(tempfile.mkdtemp(dir='/root',prefix='nv-cert-'))
- files=[base/'tls.crt',base/'tls.key']
- for x in files:shutil.copy2(x,backup/x.name)
- def restart():
-  ok=ctl('restart','nvmenu')
-  time.sleep(2)
-  return ok and ctl('is-active','--quiet','nvmenu')
- try:
-  for src,x in zip((crt,key),files):shutil.copyfile(src,x)
-  if not restart():raise ValueError('No se pudo iniciar')
- except BaseException:
-  for x in files:shutil.copyfile(backup/x.name,x)
-  restart()
-  raise
- print('Copia anterior:',backup)
+def choose():
+ print('  [1] Todo · SSH, proxy, TLS, SlowDNS y VLESS')
+ print('  [2] Solo SSH · directo, proxy y TLS')
+ print('  [3] Solo DNS · SSH dentro de SlowDNS')
+ print('  [0] Volver')
+ while True:
+  pick=input('  Perfil › ').strip()
+  if pick in ('0',''):return None
+  if pick in ('1','2','3'):return ('all','ssh','dns')[int(pick)-1]
+  print('  Escribe 1, 2 o 3. Para cancelar, 0.')
+def account(name):
+ while True:
+  u=lookup(name)
+  if not u:return
+  title('FICHA DE CUENTA')
+  show(u)
+  print('\n  [1] Cambiar perfil\n  [2] Cambiar contraseña\n  [3] Cambiar GB y días\n  [4] Reiniciar consumo')
+  if u['profile']=='all':print('  [5] UUID y enlaces VLESS\n  [6] Renovar UUID')
+  print(ink('  [7] Eliminar cuenta','91')+'\n  [0] Volver a la lista')
+  k=input('  Acción › ').strip()
+  if k in ('0',''):return
+  if k=='1':
+   profile=choose()
+   if profile and profile!=u['profile']:
+    db.execute('update users set profile=?,token=? where name=?',(profile,str(uuid.uuid4()),name))
+    print('  Perfil actualizado. Se cierran las sesiones y se invalida el UUID anterior.')
+  elif k=='2':
+   salt=secrets.token_bytes(16)
+   db.execute('update users set salt=?,digest=? where name=?',(salt,digest(password(),salt),name))
+   print('  Contraseña actualizada.')
+  elif k=='3':
+   print('  Sustituye ambos límites. Los días cuentan desde ahora.')
+   db.execute('update users set cap=?,expiry=? where name=?',(*limits(),name))
+  elif k=='4':
+   if input('  Reiniciar consumo (SI): ')=='SI':db.execute('update users set used=0 where name=?',(name,))
+  elif k=='5' and u['profile']=='all':profiles(u)
+  elif k=='6' and u['profile']=='all':
+   if input('  Invalidar UUID anterior (SI): ')=='SI':db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name))
+  elif k=='7':
+   if input('  Repite el usuario para eliminar: ')==name:
+    db.execute('delete from users where name=?',(name,));print('  Cuenta eliminada.');return
+   print('  Eliminación cancelada.')
+  else:print('  Elige una de las acciones disponibles.')
+def accounts():
+ while True:
+  rows=list(db.execute('select * from users order by name'))
+  if not rows:print('  No hay cuentas. Usa 1 para crear la primera.');return
+  for i,u in enumerate(rows,1):
+   print(ink(f'  [{i:2}] ','96')+ink(u['name'],'1;97')+' · '+types[u['profile']]+' · '+status(u))
+  k=input('\n  Número de cuenta · 0 volver › ').strip()
+  if k in ('0',''):return
+  if k.isdecimal() and 1<=int(k)<=len(rows):account(rows[int(k)-1]['name'])
+  else:print('  Número fuera de la lista.')
 def action(k):
- if k=='13':return cert()
- if k=='2':
-  if not db.execute('select 1 from users limit 1').fetchone():print('  No hay cuentas. Usa 1 para crear la primera.')
-  for u in db.execute('select * from users order by name'):show(u)
+ if k=='2':return accounts()
+ if k=='3':return ports()
+ if k=='4':return dns()
+ if k=='5':
+  if input('  Parar SlowDNS (SI): ')=='SI':ctl('disable','--now','nvdns')
   return
- if k=='9':return ports()
- if k=='10':return dns()
- if k=='11':
-  if input('Parar dnstt (escribe SI): ')=='SI':ctl('disable','--now','nvdns')
-  return
- if k not in ('1','3','4','5','6','7','8','12'):return
- if k=='1':print('  2 a 31 caracteres · empieza con minúscula · usa a-z, 0-9, _ o -')
+ if k!='1':return
+ profile=choose()
+ if not profile:return
+ if profile in ('dns','all') and not ctl('is-active','--quiet','nvdns'):
+  print('  SlowDNS está inactivo. Configúralo en la opción 4.')
+ print('  2 a 31 caracteres · empieza con minúscula · usa a-z, 0-9, _ o -')
  name=input('  Usuario (Enter para volver): ').strip()
  if not name:return
- u=lookup(name)
- if k=='1':
-  if u:raise ValueError('Ya existe')
-  create(name,password(),*limits())
-  print(ink('  Cuenta creada. Opción 8 para enlaces VLESS.','32'))
- elif not u:raise ValueError('No existe')
- elif k=='3':
-  print('  Sustituye ambos límites. Los días cuentan desde ahora.')
-  db.execute('update users set cap=?,expiry=? where name=?',(*limits(),name))
- elif k=='4':
-  salt=secrets.token_bytes(16)
-  db.execute('update users set salt=?,digest=? where name=?',(salt,digest(password(),salt),name))
- elif k=='5':db.execute('update users set enabled=1-enabled where name=?',(name,))
- elif k=='6':
-  if input('Reiniciar consumo (SI): ')=='SI':db.execute('update users set used=0 where name=?',(name,))
- elif k=='7':
-  if input('Repite el usuario para eliminar: ')==name:db.execute('delete from users where name=?',(name,));print('Eliminado')
-  return
- elif k=='8':profiles(u)
- elif k=='12':
-  if input('Invalidar UUID anterior (SI): ')=='SI':db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name))
+ if lookup(name):raise ValueError('Ya existe')
+ create(name,password(),*limits(),profile=profile)
  show(lookup(name))
-options={
- '1':'Crear cuenta','2':'Cuentas y consumo','3':'Editar cuota y días',
- '4':'Cambiar contraseña SSH','5':'Suspender o reactivar','6':'Reiniciar consumo',
- '7':'Eliminar cuenta','8':'UUID y enlaces VLESS','9':'Puertos y claves',
- '10':'Configurar SlowDNS','11':'Detener SlowDNS','12':'Renovar UUID VLESS',
- '13':'Importar certificado TLS','0':'Salir'}
+ print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
+options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Detener SlowDNS','0':'Salir'}
 def memory():
  try:
   with open('/proc/meminfo') as f:
@@ -610,9 +641,9 @@ def render():
   lead=' '+ink('◆','96')+' '+ink(label.ljust(8),'37')+' '
   return lead+ink(fit(value,n-size(lead)-1),style)
  def item(k,n):
-  c={'1':'92','5':'93','7':'91','8':'92','10':'93','11':'91','12':'93','13':'92','0':'97'}.get(k,'96')
+  c={'1':'92','4':'93','5':'91','0':'97'}.get(k,'96')
   tag=' '+ink('[','90')+ink(k.rjust(2),'1;'+c)+ink(']','90')+' '
-  return tag+ink(fit(options[k],n-7),'1;91' if k=='7' else '97')
+  return tag+ink(fit(options[k],n-7),'1;91' if k=='5' else '97')
  dnsfile=base/'dns.env'
  dns=dict(line.split('=',1) for line in dnsfile.read_text().splitlines() if '=' in line) if dnsfile.is_file() else {}
  nameserver=dns.get('ZONE','')
@@ -637,13 +668,13 @@ def render():
    filled=round(n*pct/100)
    row('  RAM  '+ink('█'*filled,'92' if pct<80 else '93')+ink('░'*(n-filled),'90')+ink(txt,'97'))
  if wide:
-  print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('CONEXIONES',right)+edge('┤'))
-  for i in range(1,7):pair(item(str(i),left),item(str(i+7),right))
+  print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('SLOWDNS',right)+edge('┤'))
+  for i in (1,2):pair(item(str(i),left),item(str(i+3),right))
   print(edge('├'+'─'*left+'┼'+'─'*right+'┤'))
-  pair(item('7',left),item('0',right))
+  pair(item('3',left),item('0',right))
   print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
  else:
-  for group,nums in [('CUENTAS',range(1,8)),('CONEXIONES',range(8,14))]:
+  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,6))]:
    print(edge('├')+divider(group,inner)+edge('┤'))
    for i in nums:row(item(str(i),inner))
   print(edge('├'+'─'*inner+'┤'))
@@ -654,10 +685,10 @@ if __name__=='__main__':
  while True:
   try:
    render()
-   k=input(ink('  ▸ ','1;96')+ink('Opción [0–13]  ','1;97')).strip()
+   k=input(ink('  ▸ ','1;96')+ink('Opción [0–5]  ','1;97')).strip()
    if not k:continue
    if k=='0':break
-   if k not in options:print('  Selecciona un número del 0 al 13.')
+   if k not in options:print('  Selecciona un número del 0 al 5.')
    else:
     title(options[k])
     action(k)
@@ -772,7 +803,7 @@ ExecStart=/usr/bin/python3 -B /opt/nvmenu/gateway.py
 UNIT
  else
  echo 'EnvironmentFile=/opt/nvmenu/dns.env' >>"$u"
- echo 'ExecStart=/opt/nvmenu/dns -udp ${LISTEN} -privkey-file /opt/nvmenu/dns.key ${ZONE} 127.0.0.1:'"$sshport" >>"$u"
+ echo 'ExecStart=/opt/nvmenu/dns -udp ${LISTEN} -privkey-file /opt/nvmenu/dns.key ${ZONE} 127.0.0.2:'"$sshport" >>"$u"
  echo 'StandardError=null' >>"$u"
  fi
  printf '[Install]\nWantedBy=multi-user.target\n' >>"$u"
@@ -789,4 +820,4 @@ PY
 /usr/local/bin/menu status
 touch "$A/.ready"
 trap - ERR
-echo 'Instalado. Ejecuta menu como root. Configura dnstt en la opción 10.'
+echo 'Instalado. Ejecuta menu como root. Configura dnstt en la opción 4.'

@@ -432,6 +432,8 @@ def title(t):
  n=min(74,shutil.get_terminal_size((80,24)).columns-3)
  print('\n'+ink('  ◆ '+t,'1;96'))
  print(ink('  '+'─'*max(1,n),'38;5;39'))
+def clear():
+ if color: print('\033[2J\033[H',end='')
 def line(k,v):
  print(f'  {k:<19} {v}')
 def address():
@@ -565,6 +567,7 @@ def choose():
   print('  Escribe 1, 2 o 3. Para cancelar, 0.')
 def account(name):
  while True:
+  clear()
   u=lookup(name)
   if not u:return
   title('FICHA DE CUENTA')
@@ -599,6 +602,7 @@ def account(name):
   else:print('  Elige una de las acciones disponibles.')
 def accounts():
  while True:
+  clear()
   rows=list(db.execute('select * from users order by name'))
   if not rows:print('  No hay cuentas. Usa 1 para crear la primera.');return
   for i,u in enumerate(rows,1):
@@ -608,6 +612,7 @@ def accounts():
   if k.isdecimal() and 1<=int(k)<=len(rows):account(rows[int(k)-1]['name'])
   else:print('  Número fuera de la lista.')
 def action(k):
+ clear()
  if k=='2':return accounts()
  if k=='3':return ports()
  if k=='4':return dns()
@@ -718,7 +723,7 @@ if __name__=='__main__':
    if k=='0':break
    if k not in options:print('  Selecciona un número del 0 al 6.')
    else:
-    title(options[k])
+    clear(); title(options[k])
     action(k)
   except (EOFError,KeyboardInterrupt):break
   except Exception as e:print(ink('  No se pudo completar: '+str(e),'31'))

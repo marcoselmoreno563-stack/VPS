@@ -17,7 +17,7 @@ m=s.split("\ncat > menu.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(m,'menu.py','exec')
 for filename,body,known in [
  ('gateway.py',g,{'51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479'}),
- ('menu.py',m,{'41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
+ ('menu.py',m,{'8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
@@ -28,6 +28,16 @@ UPDATE
  backup=$(mktemp -d /root/nvmenu-prev.XXXXXXXX)
  cp -p "$A/gateway.py" "$A/menu.py" "$backup/"
  echo "Copia de seguridad: $backup"
+ if cmp -s "$T/gateway.py" "$A/gateway.py";then
+  install -m644 "$T/menu.py" "$A/menu.next"
+  mv "$A/menu.next" "$A/menu.py"
+  if ! /usr/local/bin/menu status; then
+   cp -p "$backup/menu.py" "$A/"
+   echo 'Menú anterior restaurado';exit 1
+  fi
+  echo 'Menú actualizado sin reiniciar los túneles. Ejecuta menu.'
+  exit 0
+ fi
  restore_gateway(){
   trap - ERR
   cp -p "$backup/gateway.py" "$backup/menu.py" "$A/"
@@ -393,8 +403,10 @@ color=sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os
 def ink(s,c='36'):
  return f'\033[{c}m{s}\033[0m' if color else str(s)
 def title(t):
- print('\n'+ink('  '+t,'1;36'))
- print(ink('  '+'─'*46,'90'))
+ import shutil
+ n=min(74,shutil.get_terminal_size((80,24)).columns-3)
+ print('\n'+ink('  ◆ '+t,'1;96'))
+ print(ink('  '+'─'*max(1,n),'38;5;39'))
 def line(k,v):
  print(f'  {k:<19} {v}')
 def address():
@@ -557,28 +569,93 @@ def action(k):
  elif k=='12':
   if input('Invalidar UUID anterior (SI): ')=='SI':db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name))
  show(lookup(name))
-groups=[
- ('CUENTAS',[('1','Crear cuenta'),('2','Ver cuentas y consumo'),('3','Cambiar GB y días'),('4','Cambiar contraseña SSH'),('5','Suspender o reactivar'),('6','Reiniciar consumo'),('7','Eliminar cuenta')]),
- ('CONEXIONES',[('8','Ver UUID y enlaces VLESS'),('9','Ver puertos y claves públicas'),('10','Configurar DNSTT paso a paso'),('11','Detener DNSTT'),('12','Renovar UUID de VLESS'),('13','Importar certificado TLS')])]
-options=dict(item for _,items in groups for item in items)
+options={
+ '1':'Crear cuenta','2':'Cuentas y consumo','3':'Editar cuota y días',
+ '4':'Cambiar contraseña SSH','5':'Suspender o reactivar','6':'Reiniciar consumo',
+ '7':'Eliminar cuenta','8':'UUID y enlaces VLESS','9':'Puertos y claves',
+ '10':'Configurar SlowDNS','11':'Detener SlowDNS','12':'Renovar UUID VLESS',
+ '13':'Importar certificado TLS','0':'Salir'}
+def memory():
+ try:
+  with open('/proc/meminfo') as f:
+   m={line.split(':')[0]:int(line.split()[1]) for line in f}
+  total=m['MemTotal'];used=total-m['MemAvailable']
+  return round(100*used/total),round(used/1024),round(total/1024)
+ except (OSError,ValueError,KeyError,ZeroDivisionError):return None
 def render():
+ import shutil
  if color:print('\033[2J\033[H',end='')
- rows=list(db.execute('select * from users'))
- title('NV MENU    /    Administración')
- line('Servidor',address() or 'IP local · consulta la opción 9')
- line('Cuentas activas',f"{sum(status(u)=='activa' for u in rows)} de {len(rows)}")
- print('  '+'   '.join(f"{n} {conf[k][-1]}" for k,n in [('ssh','SSH'),('proxy','HTTP'),('tls','TLS'),('vless','VLESS')]))
- for group,items in groups:
-  title(group)
-  for num,label in items:
-   print('  '+ink(num.rjust(2),'1;36')+'   '+ink(label,'31' if num=='7' else '37'))
- print('\n  '+ink(' 0','1;36')+'   Salir\n')
+ width=max(28,min(94,shutil.get_terminal_size((80,24)).columns-1))
+ wide=width>=69
+ inner=width-2
+ left=(inner-1)//2
+ right=inner-1-left
+ def edge(s):return ink(s,'38;5;39')
+ def size(s):return len(re.sub(r'\x1b\[[\d;]*m','',s))
+ def pad(s,n):
+  return s+' '*max(0,n-size(s))
+ def fit(s,n):
+  return s if len(s)<=n else s[:max(0,n-1)]+'…'
+ def center(s,n,c='─'):
+  gap=max(0,n-size(s))
+  return edge(c*(gap//2))+s+edge(c*(gap-gap//2))
+ def row(s):
+  print(edge('│')+pad(s,inner)+edge('│'))
+ def pair(x,y):
+  if wide:row(pad(x,left)+edge('│')+pad(y,right))
+  else:row(x);row(y)
+ def divider(label,n):
+  return center(ink(' '+label+' ','1;96'),n)
+ def field(label,value,n,style='1;97'):
+  lead=' '+ink('◆','96')+' '+ink(label.ljust(8),'37')+' '
+  return lead+ink(fit(value,n-size(lead)-1),style)
+ def item(k,n):
+  c={'1':'92','5':'93','7':'91','8':'92','10':'93','11':'91','12':'93','13':'92','0':'97'}.get(k,'96')
+  tag=' '+ink('[','90')+ink(k.rjust(2),'1;'+c)+ink(']','90')+' '
+  return tag+ink(fit(options[k],n-7),'1;91' if k=='7' else '97')
+ dnsfile=base/'dns.env'
+ dns=dict(line.split('=',1) for line in dnsfile.read_text().splitlines() if '=' in line) if dnsfile.is_file() else {}
+ nameserver=dns.get('ZONE','')
+ users=list(db.execute('select * from users'))
+ count=sum(status(u)=='activa' for u in users)
+ ip=address() or next(iter(conf['local']),'—')
+ heading=' NV MENU  │  SSH + VLESS + SLOWDNS ' if width>=42 else ' NV MENU '
+ print(edge('╭')+center(ink(heading,'1;97;48;5;24'),inner)+edge('╮'))
+ l,r=(left,right) if wide else (inner,inner)
+ port=lambda key:str(conf[key][-1])
+ pair(field('IP',ip,l),field('CUENTAS',f'{count} / {len(users)} activas',r,'1;92'))
+ pair(field('NS',nameserver,l),field('SSH',port('ssh')+'   TLS '+port('tls'),r,'93'))
+ udp=dns.get('LISTEN','').rsplit(':',1)[-1]
+ pair(field('PROXY','HTTP / WS '+port('proxy'),l,'93'),field('VLESS',port('vless')+('   UDP '+udp if udp else ''),r,'93'))
+ mem=memory()
+ if mem and inner>=36:
+  pct,used,total=mem
+  print(edge('├'+'─'*left+('┴' if wide else '─')+'─'*right+'┤'))
+  txt=f' {pct:3d}%   {used} / {total} MiB'
+  n=inner-len(txt)-10
+  if n>3:
+   filled=round(n*pct/100)
+   row('  RAM  '+ink('█'*filled,'92' if pct<80 else '93')+ink('░'*(n-filled),'90')+ink(txt,'97'))
+ if wide:
+  print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('CONEXIONES',right)+edge('┤'))
+  for i in range(1,7):pair(item(str(i),left),item(str(i+7),right))
+  print(edge('├'+'─'*left+'┼'+'─'*right+'┤'))
+  pair(item('7',left),item('0',right))
+  print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
+ else:
+  for group,nums in [('CUENTAS',range(1,8)),('CONEXIONES',range(8,14))]:
+   print(edge('├')+divider(group,inner)+edge('┤'))
+   for i in nums:row(item(str(i),inner))
+  print(edge('├'+'─'*inner+'┤'))
+  row(item('0',inner))
+  print(edge('╰'+'─'*inner+'╯'))
 if __name__=='__main__':
  if len(sys.argv)>1:ports();sys.exit()
  while True:
   try:
    render()
-   k=input('  Elige una opción › ').strip()
+   k=input(ink('  ▸ ','1;96')+ink('Opción [0–13]  ','1;97')).strip()
+   if not k:continue
    if k=='0':break
    if k not in options:print('  Selecciona un número del 0 al 13.')
    else:

@@ -143,8 +143,8 @@ def status(row):
 def digest(password,salt):
  return hashlib.pbkdf2_hmac('sha256',password.encode(),salt,600000)
 def create(name,password,cap=0,expiry=0,profile='all'):
- if not re.fullmatch('[a-z][a-z0-9_-]{1,30}',name) or name=='root':raise ValueError('Usuario no válido')
- if not 10<=len(password)<=128:raise ValueError('Contraseña de 10 a 128 caracteres')
+ if not re.fullmatch('[a-z][a-z0-9_-]{0,30}',name) or name=='root':raise ValueError('Usuario no válido')
+ if not 1<=len(password)<=128:raise ValueError('La contraseña no puede estar vacía')
  salt=secrets.token_bytes(16)
  db.execute('insert into users(name,salt,digest,token,cap,expiry,profile) values(?,?,?,?,?,?,?)',(name,salt,digest(password,salt),str(uuid.uuid4()),cap,expiry,profile))
 def valid(u):
@@ -437,10 +437,14 @@ def address():
 def ports():
  title('Conexiones  /  TCP')
  line('Servidor',address() or 'Consulta la IP pública en tu proveedor')
- for k,n in [('ssh','SSH de cuentas'),('proxy','Proxy y WS /ssh'),('tls','SSH con TLS'),('vless','VLESS TCP y WSS')]:
+ for k,n in [('ssh','SSH de cuentas'),('proxy','Payload TCP'),('tls','SSH con TLS'),('vless','VLESS TCP y WSS')]:
   ports=conf[k]
   line(n,ink(ports[-1],'1;32')+(f'   (local {ports[0]})' if len(ports)>1 else ''))
- print('  En NAT verifica la asignación del proveedor.')
+ print('  SSH del panel de este VPS NAT: 188.165.238.212:421')
+ print('  Servidor SSH de clientes:',address(),conf['ssh'][-1])
+ print('  Proxy para payload:',address(),conf['proxy'][-1])
+ print('  TLS:',address(),conf['tls'][-1])
+ print('  En NAT usa los puertos públicos mostrados, no los locales.')
  print('  VLESS con TLS · TCP o WebSocket /vless · sin flow')
  title('Servicios')
  line('Cuentas','En línea' if ctl('is-active','--quiet','nvmenu') else 'Detenido')
@@ -496,13 +500,14 @@ def limits():
  if (v and not 1<=n<=10**18) or (d and not 1<=int(d)<=36500):raise ValueError('Límite inválido')
  return n,int(time.time())+86400*int(d) if d else 0
 def password():
- p=getpass.getpass('Contraseña SSH (10-128 caracteres): ')
- if not 10<=len(p)<=128 or p!=getpass.getpass('Repite: '):raise ValueError('Revisa la contraseña')
+ p=input('  Contraseña visible: ')
+ if not 1<=len(p)<=128:raise ValueError('La contraseña no puede estar vacía')
  return p
 def show(u):
  st=status(u)
  print('\n  '+ink(u['name'],'1;37')+'  '+ink(st.upper(),'32' if st=='activa' else '33'))
  line('Perfil',types[u['profile']])
+ line('Clave SSH/DNS','No recuperable · opción 2 para cambiarla')
  cap=u['cap']
  limit=f'{cap/1e9:g} GB' if cap else 'sin límite'
  line('Consumo',f"{u['used']:,} bytes / {limit}")
@@ -561,8 +566,9 @@ def account(name):
     print('  Perfil actualizado. Se cierran las sesiones y se invalida el UUID anterior.')
   elif k=='2':
    salt=secrets.token_bytes(16)
-   db.execute('update users set salt=?,digest=? where name=?',(salt,digest(password(),salt),name))
-   print('  Contraseña actualizada.')
+   p=password()
+   db.execute('update users set salt=?,digest=? where name=?',(salt,digest(p,salt),name))
+   print('  Contraseña nueva:',p)
   elif k=='3':
    print('  Sustituye ambos límites. Los días cuentan desde ahora.')
    db.execute('update users set cap=?,expiry=? where name=?',(*limits(),name))
@@ -598,12 +604,18 @@ def action(k):
  if not profile:return
  if profile in ('dns','all') and not ctl('is-active','--quiet','nvdns'):
   print('  SlowDNS está inactivo. Configúralo en la opción 4.')
- print('  2 a 31 caracteres · empieza con minúscula · usa a-z, 0-9, _ o -')
+ print('  Usuario desde una letra · a-z, 0-9, _ o -')
  name=input('  Usuario (Enter para volver): ').strip()
  if not name:return
  if lookup(name):raise ValueError('Ya existe')
- create(name,password(),*limits(),profile=profile)
+ p=password()
+ create(name,p,*limits(),profile=profile)
  show(lookup(name))
+ print('  Usuario:',name,'  Contraseña:',p)
+ print('  SSH:',address(),conf['ssh'][-1],'  Proxy:',conf['proxy'][-1],'  TLS:',conf['tls'][-1])
+ if profile in ('dns','all'):
+  print('  Clave pública SlowDNS:',(base/'dns.pub').read_text().strip())
+  print('  SlowDNS:',(base/'dns.env').read_text().strip() if (base/'dns.env').exists() else 'Configura la opción 4')
  print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
 options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Detener SlowDNS','0':'Salir'}
 def memory():
@@ -657,7 +669,7 @@ def render():
  pair(field('IP',ip,l),field('CUENTAS',f'{count} / {len(users)} activas',r,'1;92'))
  pair(field('NS',nameserver,l),field('SSH',port('ssh')+'   TLS '+port('tls'),r,'93'))
  udp=dns.get('LISTEN','').rsplit(':',1)[-1]
- pair(field('PROXY','HTTP / WS '+port('proxy'),l,'93'),field('VLESS',port('vless')+('   UDP '+udp if udp else ''),r,'93'))
+ pair(field('PROXY','Payload '+port('proxy'),l,'93'),field('VLESS',port('vless')+('   UDP '+udp if udp else ''),r,'93'))
  mem=memory()
  if mem and inner>=36:
   pct,used,total=mem

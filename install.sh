@@ -449,8 +449,13 @@ def ports():
 def dns():
  title('Configurar SlowDNS')
  ip=address()
- print('  IP pública detectada: '+ink(ip or 'no detectada','1;92'))
- print('  Ejemplo: para example.com usa ns2.example.com como servidor NS')
+ print('  '+ink('PASO 1','1;96')+' · Elige un subdominio para usar en NPV, por ejemplo d2.example.com')
+ print('  '+ink('PASO 2','1;96')+' · Crea un registro A para el servidor NS, por ejemplo ns2.example.com')
+ print('             IPv4 del A: '+ink(ip or 'no detectada','1;92')+' · Proxy: '+ink('DNS only / nube gris','1;93'))
+ print('  '+ink('PASO 3','1;96')+' · Crea un registro NS con nombre d2.example.com')
+ print('             Destino del NS: ns2.example.com')
+ print('  '+ink('PASO 4','1;96')+' · En NPV escribe d2.example.com, no ns2.example.com')
+ print('')
  domain=input('Subdominio que pondrás en NPV (ej. d2.example.com): ').strip().lower().rstrip('.')
  if not domain:return
  if len(domain)>200 or len(domain.split('.'))<3 or any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in domain.split('.')):raise ValueError('Dominio inválido')

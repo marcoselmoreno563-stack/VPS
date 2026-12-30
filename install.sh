@@ -702,9 +702,9 @@ def render():
    row('  RAM  '+ink('█'*filled,'92' if pct<80 else '93')+ink('░'*(n-filled),'90')+ink(txt,'97'))
  if wide:
   print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('SLOWDNS',right)+edge('┤'))
-  for i in (1,2):pair(item(str(i),left),item(str(i+3),right))
+  for i,j in ((1,4),(2,5),(3,6)):pair(item(str(i),left),item(str(j),right))
   print(edge('├'+'─'*left+'┼'+'─'*right+'┤'))
-  pair(item('3',left),item('0',right))
+  pair(item('0',left),item('0',right))
   print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
  else:
   for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,7))]:

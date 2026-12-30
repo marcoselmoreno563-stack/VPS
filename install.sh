@@ -125,11 +125,25 @@ db.execute("PRAGMA synchronous=NORMAL")
 db.execute("""CREATE TABLE IF NOT EXISTS users(
  name TEXT PRIMARY KEY, salt BLOB, digest BLOB, token TEXT UNIQUE,
  cap INTEGER, expiry INTEGER, used INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)""")
-types={'all':'Todo','ssh':'Solo SSH','dns':'Solo DNS'}
+types={'all':'Todo','ssh':'Solo SSH','dns':'Solo DNS','vless':'Solo VLESS'}
 if 'profile' not in {r[1] for r in db.execute('pragma table_info(users)')}:
- db.execute("alter table users add column profile TEXT NOT NULL DEFAULT 'all' CHECK(profile IN ('all','ssh','dns'))")
+ db.execute("alter table users add column profile TEXT NOT NULL DEFAULT 'all' CHECK(profile IN ('all','ssh','dns','vless'))")
 if 'devices' not in {r[1] for r in db.execute('pragma table_info(users)')}:
  db.execute("alter table users add column devices INTEGER NOT NULL DEFAULT 0")
+def migrate():
+ sql=db.execute("select sql from sqlite_master where name='users'").fetchone()[0]
+ if "'vless'" in sql:return
+ db.execute('begin immediate')
+ try:
+  db.execute("create table users_new(name TEXT PRIMARY KEY, salt BLOB, digest BLOB, token TEXT UNIQUE, cap INTEGER, expiry INTEGER, used INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1, profile TEXT NOT NULL DEFAULT 'all' CHECK(profile IN ('all','ssh','dns','vless')), devices INTEGER NOT NULL DEFAULT 0)")
+  db.execute("insert into users_new(name,salt,digest,token,cap,expiry,used,enabled,profile,devices) select name,salt,digest,token,cap,expiry,used,enabled,profile,devices from users")
+  db.execute('drop table users')
+  db.execute('alter table users_new rename to users')
+  db.execute('commit')
+ except Exception:
+  db.execute('rollback');raise
+try:migrate()
+except sqlite3.OperationalError:pass
 def purge():
  db.execute('delete from users where expiry>0 and expiry<=?',(time.time(),))
 def lookup(name):
@@ -257,11 +271,11 @@ async def upgrade_vless(r,w):
  raw=b'G'+await r.readuntil(b'\r\n\r\n')
  if len(raw)>16384:raise ValueError
  lines=raw.split(b'\r\n')
- if not re.fullmatch(rb'GET /[^ \r\n]* HTTP/1\.1',lines[0]):raise ValueError
+ if not re.fullmatch(rb'GET /[^ \r\n]* HTTP/1\.[01]',lines[0]):raise ValueError
  fields={}
  for line in lines[1:-2]:
   k,sep,v=line.partition(b':')
-  if not sep:raise ValueError
+  if not sep:continue
   fields.setdefault(k.strip().lower(),[]).append(v.strip())
  def tokens(k):return {x.strip().lower() for v in fields.get(k,[]) for x in v.split(b',')}
  if b'websocket' not in tokens(b'upgrade') or b'upgrade' not in tokens(b'connection'):raise ValueError
@@ -269,8 +283,14 @@ async def upgrade_vless(r,w):
  keys=fields.get(b'sec-websocket-key',[])
  if len(keys)!=1 or len(base64.b64decode(keys[0],validate=True))!=16:raise ValueError
  accept=base64.b64encode(hashlib.sha1(keys[0]+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
- await send(w,b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+b'\r\n\r\n')
- return BinaryWS(r,w)
+ early=echo=b''
+ offered=fields.get(b'sec-websocket-protocol',[b''])[0].split(b',')[0].strip()
+ if offered and b'ed=' in lines[0]:
+  try:early=base64.urlsafe_b64decode(offered+b'='*(-len(offered)%4));echo=b'Sec-WebSocket-Protocol: '+offered+b'\r\n'
+  except ValueError:early=b''
+ await send(w,b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+b'\r\n'+echo+b'\r\n')
+ ws=BinaryWS(r,w);ws.buf.extend(early)
+ return ws
 
 async def vless(r,w):
  peer=w.get_extra_info('peername')[0];reg=None
@@ -284,7 +304,7 @@ async def vless(r,w):
    if version!=b'\0':return
    ident=str(uuid.UUID(bytes=await take(16)))
    u=db.execute('select * from users where token=?',(ident,)).fetchone()
-   if status(u)!='activa' or u['profile']!='all':return
+   if status(u)!='activa' or u['profile'] not in ('all','vless'):return
    await take((await take(1))[0])
    if await take(1)!=b'\1':return
    p=int.from_bytes(await take(2),'big');kind=(await take(1))[0]
@@ -455,7 +475,7 @@ def foot(c='38;5;39'):
 def bar(s='',c='38;5;39'):
  print(ink('│',c)+'  '+s)
 def line(k,v,c='1;97'):
- bar(ink(k.ljust(12),'37')+ink(v,c))
+ bar(ink(k.ljust(15),'37')+ink(v,c))
 def box(t,items):
  n=width()-2
  print('\n'+ink('╭','38;5;39')+ink(f' {t} '.center(n,'─'),'1;96')+ink('╮','38;5;39'))
@@ -478,19 +498,23 @@ def pause():
 def address():
  return conf.get('public') or next((x for x in conf['local'] if ipaddress.ip_address(x).is_global and ':' not in x),'')
 def dnsinfo(c='38;5;39'):
- zone=dnsenv().get('ZONE')
+ env=dnsenv();zone=env.get('ZONE')
  try:key=(base/'dns.pub').read_text().strip()
  except OSError:key='no encontrada en '+str(base/'dns.pub')
  bar(ink('SLOWDNS','1;96'),c)
- bar(ink('NS','37')+'  '+ink(zone or 'sin configurar (opción 4 del menú)','1;97' if zone else '1;93'),c)
+ bar(ink('NS'.ljust(15),'37')+ink(zone or 'sin configurar (opción 4 del menú)','1;97' if zone else '1;93'),c)
+ bar(ink('Resolver'.ljust(15),'37')+ink('8.8.8.8:53  o  1.1.1.1:53','1;92'),c)
+ bar(ink('Puerto del DNS'.ljust(15),'37')+ink('53 UDP (siempre el 53)','1;92'),c)
+ bar(ink('Puerto SSH'.ljust(15),'37')+ink(f"{conf['ssh'][0]} (el que usa el túnel DNS)",'1;97'),c)
  bar(ink('Clave pública','37'),c)
  print('   '+ink(key,'1;93'))
 def ports():
- head('PUERTOS DE CONEXIÓN')
+ head('DATOS DE CONEXIÓN')
  line('Servidor',address() or 'consulta tu proveedor','1;96')
  bar()
  for k,n in [('ssh','SSH'),('proxy','Payload'),('tls','TLS'),('vless','VLESS')]:
   line(n,str(conf[k][-1]),'1;92')
+ bar(ink('VLESS: cualquier ruta WS, Host y SNI vale','90'))
  bar();dnsinfo()
  foot()
 def dnsenv():
@@ -607,8 +631,7 @@ def dns():
  zone=dnsenv().get('ZONE')
  if zone and ctl('is-active','--quiet','nvdns'):
   head('SLOWDNS FUNCIONANDO','1;92')
-  bar(ink('NS','37'),'1;92');print('   '+ink(zone,'1;97'))
-  bar(ink('Public Key','37'),'1;92');print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+  dnsinfo('1;92')
   foot('1;92')
   if ask('¿Cambiar la configuración? (s/N)').lower() not in ('s','si','sí'):return False
  while True:
@@ -640,10 +663,7 @@ def dns():
   print('\n  '+ink(' NO ESTÁ BIEN CONFIGURADO ','1;97;41'))
   if ask('Enter para configurar de nuevo (0 = salir)')=='0':return False
  head('SLOWDNS FUNCIONANDO','1;92')
- bar(ink('NS','37'),'1;92')
- print('   '+ink(domain,'1;97'))
- bar(ink('Public Key','37'),'1;92')
- print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+ dnsinfo('1;92')
  foot('1;92')
 def updates():
  import tempfile,urllib.request
@@ -734,6 +754,8 @@ def created(u,password_):
   bar('','1;92');dnsinfo('1;92')
  if profile=='all':
   bar('','1;92');bar(ink('Enlaces VLESS en Gestionar cuentas','90'),'1;92')
+ if profile=='vless':
+  bar('','1;92');line('Puerto VLESS',str(conf['vless'][-1]))
  foot('1;92')
 def profiles(u):
  host=address()
@@ -755,19 +777,22 @@ def profiles(u):
  dest=quote(host,safe='.-')
  link=f"vless://{u['token']}@{dest}:{conf['vless'][-1]}?encryption=none&security=tls"
  if not re.fullmatch('[0-9.]+',dest):link+='&sni='+dest
+ if cert.issuer==cert.subject:link+='&allowInsecure=1'
  for label,params in [('TCP','type=tcp'),('WebSocket','type=ws&path=%2Fvless')]:
   print('\n  '+ink(label+' + TLS','1;96')+'\n'+link+'&'+params+'#'+u['name']+'-'+label)
- warn('Con certificado propio, activa la confianza en tu app')
+ ok('Ruta WS, Host y SNI: pon los que quieras, conecta igual')
+ if cert.issuer==cert.subject:warn('Certificado propio: activa "permitir inseguro" en la app')
 def choose():
  box('TIPO DE CUENTA',[('1','Todo','SSH, proxy, TLS, SlowDNS y VLESS','92'),
   ('2','Solo SSH','directo, proxy y TLS','96'),
   ('3','Solo DNS','SSH dentro de SlowDNS','93'),
+  ('4','Solo VLESS','TCP y WebSocket con TLS','95'),
   ('0','Volver','','91')])
  while True:
   pick=ask('Perfil')
   if pick in ('0',''):return None
-  if pick in ('1','2','3'):return ('all','ssh','dns')[int(pick)-1]
-  bad('Escribe 1, 2, 3 o 0')
+  if pick in ('1','2','3','4'):return ('all','ssh','dns','vless')[int(pick)-1]
+  bad('Escribe 1, 2, 3, 4 o 0')
 def newaccount():
  profile=choose()
  if not profile:return False
@@ -786,48 +811,52 @@ def newaccount():
  create(name,p,*lim,profile=profile,devices=askdevices())
  clear()
  created(lookup(name),p)
+ if profile=='vless':profiles(lookup(name))
 def account(name):
  while True:
   clear()
   u=lookup(name)
   if not u:return
   show(u)
-  items=[('1','Cambiar tipo','Todo, solo SSH o solo DNS','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB, días y dispositivos','límites nuevos desde hoy','96'),('4','Reiniciar consumo','pone los GB a cero','93'),
-   ('5','Reactivar cuenta' if not u['enabled'] else 'Suspender cuenta','corta las sesiones al instante' if u['enabled'] else 'vuelve a dejarla conectar','93')]
-  if u['profile']=='all':items+=[('6','Ver enlaces VLESS','TCP y WebSocket con TLS','92'),('7','Renovar UUID','invalida el enlace actual','93')]
-  box('ACCIONES',items+[('8','Eliminar cuenta','no se puede deshacer','91'),('0','Volver','','90')])
+  acts=[('type','Cambiar tipo','Todo, SSH, DNS o VLESS','96'),('pass','Cambiar contraseña','','96'),('limits','Cambiar GB, días y dispositivos','límites nuevos desde hoy','96'),('reset','Reiniciar consumo','pone los GB a cero','93'),
+   ('toggle','Reactivar cuenta' if not u['enabled'] else 'Suspender cuenta','corta las sesiones al instante' if u['enabled'] else 'vuelve a dejarla conectar','93')]
+  if u['profile'] in ('all','vless'):acts+=[('links','Ver enlaces VLESS','TCP y WebSocket con TLS','92'),('uuid','Renovar UUID','invalida el enlace actual','93')]
+  acts.append(('del','Eliminar cuenta','no se puede deshacer','91'))
+  box('ACCIONES',[(str(i),l,d,c) for i,(_,l,d,c) in enumerate(acts,1)]+[('0','Volver','','90')])
   k=ask('Acción')
   if k in ('0',''):return
-  if k=='1':
+  if not (k.isdecimal() and 1<=int(k)<=len(acts)):
+   bad('Opción no válida');pause();continue
+  act=acts[int(k)-1][0]
+  if act=='type':
    profile=choose()
    if not profile or profile==u['profile']:continue
    db.execute('update users set profile=?,token=? where name=?',(profile,str(uuid.uuid4()),name))
    ok('Tipo cambiado. Sesiones cerradas y UUID renovado')
-  elif k=='2':
+  elif act=='pass':
    salt=secrets.token_bytes(16)
    p=askpassword()
    db.execute('update users set salt=?,digest=? where name=?',(salt,digest(p,salt),name))
    ok('Contraseña nueva: '+p)
-  elif k=='3':
+  elif act=='limits':
    warn('Sustituye los límites; los días cuentan desde hoy')
    lim=limits()
    db.execute('update users set cap=?,expiry=?,devices=? where name=?',(*lim,askdevices(),name))
    ok('Límites actualizados')
-  elif k=='4':
+  elif act=='reset':
    if ask('Escribe SI para reiniciar el consumo').upper()!='SI':continue
    db.execute('update users set used=0 where name=?',(name,));ok('Consumo a cero')
-  elif k=='5':
+  elif act=='toggle':
    db.execute('update users set enabled=? where name=?',(0 if u['enabled'] else 1,name))
    ok('Cuenta suspendida' if u['enabled'] else 'Cuenta reactivada')
-  elif k=='6' and u['profile']=='all':clear();profiles(u)
-  elif k=='7' and u['profile']=='all':
+  elif act=='links':clear();profiles(u)
+  elif act=='uuid':
    if ask('Escribe SI para invalidar el UUID actual').upper()!='SI':continue
    db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name));ok('UUID renovado')
-  elif k=='8':
+  elif act=='del':
    if ask(f'Escribe "{name}" para eliminarla')==name:
     db.execute('delete from users where name=?',(name,));ok('Cuenta eliminada');pause();return
    warn('Eliminación cancelada')
-  else:bad('Opción no válida')
   pause()
 def left(u):
  st=status(u)

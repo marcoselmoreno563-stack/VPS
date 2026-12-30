@@ -128,6 +128,10 @@ db.execute("""CREATE TABLE IF NOT EXISTS users(
 types={'all':'Todo','ssh':'Solo SSH','dns':'Solo DNS'}
 if 'profile' not in {r[1] for r in db.execute('pragma table_info(users)')}:
  db.execute("alter table users add column profile TEXT NOT NULL DEFAULT 'all' CHECK(profile IN ('all','ssh','dns'))")
+if 'devices' not in {r[1] for r in db.execute('pragma table_info(users)')}:
+ db.execute("alter table users add column devices INTEGER NOT NULL DEFAULT 0")
+def purge():
+ db.execute('delete from users where expiry>0 and expiry<=?',(time.time(),))
 def lookup(name):
  return db.execute('select * from users where name=?',(name,)).fetchone()
 def status(row):
@@ -137,11 +141,11 @@ def status(row):
  return 'activa'
 def digest(password,salt):
  return hashlib.pbkdf2_hmac('sha256',password.encode(),salt,600000)
-def create(name,password,cap=0,expiry=0,profile='all'):
+def create(name,password,cap=0,expiry=0,profile='all',devices=0):
  if not re.fullmatch('[a-z][a-z0-9_-]{0,30}',name) or name=='root':raise ValueError('Usuario no válido')
  if not 1<=len(password)<=128:raise ValueError('La contraseña no puede estar vacía')
  salt=secrets.token_bytes(16)
- db.execute('insert into users(name,salt,digest,token,cap,expiry,profile) values(?,?,?,?,?,?,?)',(name,salt,digest(password,salt),str(uuid.uuid4()),cap,expiry,profile))
+ db.execute('insert into users(name,salt,digest,token,cap,expiry,profile,devices) values(?,?,?,?,?,?,?,?)',(name,salt,digest(password,salt),str(uuid.uuid4()),cap,expiry,profile,devices))
 def valid(u):
  row=lookup(u['name'])
  return status(row)=='activa' and row['token']==u['token'] and row['digest']==u['digest'] and row['profile']==u['profile']
@@ -176,6 +180,8 @@ async def dest(host,port):
    except OSError:pass
  raise ValueError
 active={}
+ssh_sessions={}
+vless_ips={}
 async def tunnel(u,host,port,r,w,vl=False):
  remote=None
  try:
@@ -197,7 +203,8 @@ class SSH(asyncssh.SSHServer):
   # the fixed proxy/TLS upstream use the regular listener address.
   self.mode='dns' if c.get_extra_info('sockname')[0]=='127.0.0.2' else 'ssh'
   if self.mode=='dns' and not ipaddress.ip_address(c.get_extra_info('peername')[0]).is_loopback:c.abort()
- def connection_lost(self,e):active.pop(self.c,None)
+ def connection_lost(self,e):
+  active.pop(self.c,None);ssh_sessions.pop(self.c,None)
  def password_auth_supported(self):return True
  async def validate_password(self,name,pw):
   self.tries+=1
@@ -207,7 +214,9 @@ class SSH(asyncssh.SSHServer):
   async with gate:
    check=await a.to_thread(digest,pw,u['salt'] if u else bytes(16))
   if u and hmac.compare_digest(check,u['digest']) and valid(u) and u['profile'] in ('all',self.mode):
+   if u['devices'] and sum(1 for n in ssh_sessions.values() if n==u['name'])>=u['devices']:return False
    self.u=u
+   ssh_sessions[self.c]=u['name']
    return True
   return False
  def auth_completed(self):active[self.c]=self.u
@@ -264,6 +273,7 @@ async def upgrade_vless(r,w):
  return BinaryWS(r,w)
 
 async def vless(r,w):
+ peer=w.get_extra_info('peername')[0];reg=None
  try:
   async with a.timeout(10):
    version=await r.readexactly(1)
@@ -281,9 +291,16 @@ async def vless(r,w):
    if kind==2:host=(await take((await take(1))[0])).decode('ascii')
    elif kind in (1,3):host=str(ipaddress.ip_address(await take(4 if kind==1 else 16)))
    else:return
+  ips=vless_ips.setdefault(u['name'],{})
+  if u['devices'] and peer not in ips and len(ips)>=u['devices']:return
+  ips[peer]=ips.get(peer,0)+1;reg=(ips,peer)
   await tunnel(u,host,p,r,w,True)
  except (EOFError,OSError,ValueError,a.LimitOverrunError):pass
- finally:w.close()
+ finally:
+  if reg:
+   reg[0][reg[1]]-=1
+   if reg[0][reg[1]]<=0:del reg[0][reg[1]]
+  w.close()
 NL=rb'(?>\r\n|\n|\r(?!\n|$)|\[crlf\]|\[cr\]\[lf\]|\[lf\]|\[cr\]|\\r\\n|\\n)'
 END=re.compile(NL+rb'[ \t]*'+NL,re.I)
 LEAD=re.compile(rb'^(?:[ \t]|'+NL+rb')+',re.I)
@@ -398,13 +415,15 @@ async def serve():
  ctx.load_cert_chain(base/'tls.crt',base/'tls.key')
  listeners=[]
  for p in conf['ssh']:
-  listeners.append(await asyncssh.create_server(SSH,'',p,server_host_keys=[str(base/'host')],encoding=None,login_timeout=25,compression_algs=None))
+  listeners.append(await asyncssh.create_server(SSH,'',p,server_host_keys=[str(base/'host')],encoding=None,login_timeout=25,compression_algs=None,keepalive_interval=30,keepalive_count_max=3))
  async def tls(r,w):await front(r,w,True)
  for kind,handler in [('proxy',front),('tls',tls),('vless',vless)]:
   for p in conf[kind]:
    listeners.append(await a.start_server(handler,None,p,**({} if kind=='proxy' else dict(ssl=ctx,ssl_handshake_timeout=10))))
+ nxt=0
  while True:
   await a.sleep(1)
+  if time.time()>=nxt:purge();nxt=time.time()+30
   for c,u in list(active.items()):
    if not valid(u):
     with suppress(Exception):c.close()
@@ -458,17 +477,21 @@ def pause():
  if sys.stdin.isatty():input(ink('\n  Pulsa Enter para continuar… ','90'))
 def address():
  return conf.get('public') or next((x for x in conf['local'] if ipaddress.ip_address(x).is_global and ':' not in x),'')
+def dnsinfo(c='38;5;39'):
+ zone=dnsenv().get('ZONE')
+ try:key=(base/'dns.pub').read_text().strip()
+ except OSError:key='no encontrada en '+str(base/'dns.pub')
+ bar(ink('SLOWDNS','1;96'),c)
+ bar(ink('NS','37')+'  '+ink(zone or 'sin configurar (opción 4 del menú)','1;97' if zone else '1;93'),c)
+ bar(ink('Clave pública','37'),c)
+ print('   '+ink(key,'1;93'))
 def ports():
  head('PUERTOS DE CONEXIÓN')
  line('Servidor',address() or 'consulta tu proveedor','1;96')
  bar()
  for k,n in [('ssh','SSH'),('proxy','Payload'),('tls','TLS'),('vless','VLESS')]:
   line(n,str(conf[k][-1]),'1;92')
- zone=dnsenv().get('ZONE')
- if zone:
-  bar();bar(ink('SLOWDNS','1;96'))
-  bar(ink('NS','37'));print('   '+ink(zone,'1;97'))
-  bar(ink('Public Key','37'));print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+ bar();dnsinfo()
  foot()
 def dnsenv():
  p=base/'dns.env'
@@ -659,6 +682,12 @@ def askpassword():
   p=ask('Contraseña')
   if 1<=len(p)<=128:return p
   bad('No puede estar vacía (máximo 128)')
+def askdevices():
+ while True:
+  v=ask('Dispositivos a la vez (Enter = ilimitados)')
+  if not v:return 0
+  if v.isdecimal() and 1<=int(v)<=1000:return int(v)
+  bad('Escribe un número, por ejemplo 1 o 2')
 def limits():
  while True:
   v=ask('GB de datos (Enter = ilimitado)').replace(',','.')
@@ -685,6 +714,9 @@ def show(u):
   n=min(24,int(24*u['used']/cap))
   line('',ink('█'*n,'92')+ink('░'*(24-n),'90')+f" {100*u['used']/cap:.0f}%")
  line('Caduca',expires(u))
+ line('Dispositivos',str(u['devices']) if u['devices'] else '∞')
+ if u['profile'] in ('all','dns'):
+  bar();dnsinfo()
  foot()
 def created(u,password_):
  profile=u['profile']
@@ -694,16 +726,12 @@ def created(u,password_):
  line('Tipo',types[profile])
  line('Datos',f"{u['cap']/1e9:g} GB" if u['cap'] else 'Ilimitados')
  line('Caduca',expires(u))
+ line('Dispositivos',str(u['devices']) if u['devices'] else 'Ilimitados')
  if profile in ('all','ssh'):
   bar('','1;92');bar(ink('PUERTOS SSH','1;96'),'1;92')
   for k,n in [('ssh','Directo'),('proxy','Payload'),('tls','TLS')]:line(n,str(conf[k][-1]))
  if profile in ('all','dns'):
-  bar('','1;92');bar(ink('SLOWDNS','1;96'),'1;92')
-  zone=dnsenv().get('ZONE')
-  if zone and ctl('is-active','--quiet','nvdns'):
-   bar(ink('NS','37'),'1;92');print('   '+ink(zone,'1;97'))
-   bar(ink('Public Key','37'),'1;92');print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
-  else:bar(ink('SlowDNS sin activar: opción 4 del menú','1;93'),'1;92')
+  bar('','1;92');dnsinfo('1;92')
  if profile=='all':
   bar('','1;92');bar(ink('Enlaces VLESS en Gestionar cuentas','90'),'1;92')
  foot('1;92')
@@ -754,7 +782,8 @@ def newaccount():
   elif lookup(name):bad('Ese usuario ya existe')
   else:break
  p=askpassword()
- create(name,p,*limits(),profile=profile)
+ lim=limits()
+ create(name,p,*lim,profile=profile,devices=askdevices())
  clear()
  created(lookup(name),p)
 def account(name):
@@ -763,7 +792,7 @@ def account(name):
   u=lookup(name)
   if not u:return
   show(u)
-  items=[('1','Cambiar tipo','Todo, solo SSH o solo DNS','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB y días','límites nuevos desde hoy','96'),('4','Reiniciar consumo','pone los GB a cero','93'),
+  items=[('1','Cambiar tipo','Todo, solo SSH o solo DNS','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB, días y dispositivos','límites nuevos desde hoy','96'),('4','Reiniciar consumo','pone los GB a cero','93'),
    ('5','Reactivar cuenta' if not u['enabled'] else 'Suspender cuenta','corta las sesiones al instante' if u['enabled'] else 'vuelve a dejarla conectar','93')]
   if u['profile']=='all':items+=[('6','Ver enlaces VLESS','TCP y WebSocket con TLS','92'),('7','Renovar UUID','invalida el enlace actual','93')]
   box('ACCIONES',items+[('8','Eliminar cuenta','no se puede deshacer','91'),('0','Volver','','90')])
@@ -780,8 +809,9 @@ def account(name):
    db.execute('update users set salt=?,digest=? where name=?',(salt,digest(p,salt),name))
    ok('Contraseña nueva: '+p)
   elif k=='3':
-   warn('Sustituye ambos límites; los días cuentan desde hoy')
-   db.execute('update users set cap=?,expiry=? where name=?',(*limits(),name))
+   warn('Sustituye los límites; los días cuentan desde hoy')
+   lim=limits()
+   db.execute('update users set cap=?,expiry=?,devices=? where name=?',(*lim,askdevices(),name))
    ok('Límites actualizados')
   elif k=='4':
    if ask('Escribe SI para reiniciar el consumo').upper()!='SI':continue
@@ -808,6 +838,7 @@ def left(u):
 def accounts():
  while True:
   clear()
+  purge()
   rows=list(db.execute('select * from users order by name'))
   if not rows:warn('No hay cuentas. Crea la primera con la opción 1.');return
   items=[(str(i),u['name']+' · '+types[u['profile']],left(u),'92' if status(u)=='activa' else '91') for i,u in enumerate(rows,1)]
@@ -823,6 +854,7 @@ options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Datos de conexión','4'
 hints={'1':'usuario, GB y días','2':'editar, suspender, borrar','3':'IP, puertos y enlaces','4':'dominio NS y clave','5':'buscar versión nueva'}
 def render():
  clear()
+ purge()
  users=list(db.execute('select * from users'))
  live=[u for u in users if status(u)=='activa']
  soon=[u['name'] for u in live if u['expiry'] and u['expiry']-time.time()<3*86400]

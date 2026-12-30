@@ -548,10 +548,11 @@ def profiles(u):
  print('\n  Verifica el destino y el certificado antes de importar.')
  print('  Con certificado propio, configura la confianza en el cliente.')
 def choose():
- print('  [1] Todo · SSH, proxy, TLS, SlowDNS y VLESS')
- print('  [2] Solo SSH · directo, proxy y TLS')
- print('  [3] Solo DNS · SSH dentro de SlowDNS')
- print('  [0] Volver')
+ title('Tipo de cuenta')
+ print('  '+ink('[1]','1;96')+' '+ink('Todo','1;97')+' · SSH, proxy, TLS, SlowDNS y VLESS')
+ print('  '+ink('[2]','1;96')+' '+ink('Solo SSH','1;97')+' · directo, proxy y TLS')
+ print('  '+ink('[3]','1;96')+' '+ink('Solo DNS','1;97')+' · SSH dentro de SlowDNS')
+ print('  '+ink('[0]','90')+' Volver\n')
  while True:
   pick=input('  Perfil › ').strip()
   if pick in ('0',''):return None
@@ -622,10 +623,11 @@ def action(k):
  create(name,p,*limits(),profile=profile)
  show(lookup(name))
  print('  Usuario:',name,'  Contraseña:',p)
- print('  SSH:',address(),conf['ssh'][-1],'  Proxy:',conf['proxy'][-1],'  TLS:',conf['tls'][-1])
+ if profile!='dns':print('  SSH:',address(),conf['ssh'][-1],'  Proxy:',conf['proxy'][-1],'  TLS:',conf['tls'][-1])
  if profile in ('dns','all'):
   print('  Clave pública SlowDNS:',(base/'dns.pub').read_text().strip())
-  print('  SlowDNS:',(base/'dns.env').read_text().strip() if (base/'dns.env').exists() else 'Configura la opción 4')
+  env=dict(x.split('=',1) for x in (base/'dns.env').read_text().splitlines() if '=' in x) if (base/'dns.env').exists() else {}
+  print('  Dominio SlowDNS:',env.get('ZONE','Configura la opción 4'))
  print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
 options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Buscar actualizaciones','0':'Salir'}
 def memory():

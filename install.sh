@@ -628,12 +628,18 @@ def localip():
   if mine in conf['local']:return ipaddress.ip_address(mine)
  except OSError:pass
  return next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None) or ipaddress.ip_address(conf['local'][0])
+def listening(p):
+ try:
+  with socket.create_connection(('127.0.0.1',p),1.5):return True
+  return True
+ except OSError:return False
 def ports():
  head('DATOS DE CONEXIÓN')
  line('Servidor',address() or 'consulta tu proveedor','1;96')
  bar()
  for k,n in [('ssh','SSH'),('proxy','Payload'),('tls','TLS'),('vless','VLESS')]:
-  line(n,str(conf[k][-1]),'1;92')
+  line(n,'   '.join(f"{p} {'✔' if listening(p) else '✘'}" for p in conf[k]),'1;92')
+ bar(ink('Usa el último puerto de cada fila en la app. ✔ = el servidor lo escucha','90'))
  bar(ink('VLESS: cualquier ruta WS, Host y SNI vale','90'))
  bar();line('UDPGW','127.0.0.1:7300 (va dentro del SSH)','1;92')
  bar();dnsinfo()
@@ -1088,13 +1094,13 @@ def free(p):
    with socket.socket(socket.AF_INET6) as s:s.bind(('::',p))
  except OSError:return False
  used.add(p);return True
-for k,ports in dict(ssh=[22,2222,22222],proxy=[80,8080,18080],tls=[4443,8443,14443],vless=[443,8444,14444]).items():
- p=next((x for x in ports if free(x)),None)
+for k,ports in dict(ssh=[22,2222,22222,2200,2022,222],proxy=[80,8080,18080,8880,8000,8888],tls=[4443,8443,14443,2053,2083,9443],vless=[443,8444,14444,2087,2096,10443]).items():
+ p=next((x for x in ports if free(x)),None) or next((x for x in range(20000,60000) if free(x)),None)
  if not p:raise SystemExit('Sin puerto libre para '+k)
  c[k]=[p]
 for k,v in zip(('ssh','proxy','tls','vless'),os.environ.get('NAT_PORTS','').split()):
  p=int(v)
- if not free(p):raise SystemExit('Puerto NAT ocupado '+v)
+ if not free(p):raise SystemExit(f'El puerto NAT {v} lo usa otro programa en este VPS. Libéralo o pide a tu proveedor otro puerto: el externo y el interno deben coincidir.')
  c[k].append(p)
 print(c)
 json.dump(c,open('config.json','w'))

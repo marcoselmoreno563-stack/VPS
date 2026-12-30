@@ -6,34 +6,27 @@ A=/opt/nvmenu
 D=/var/lib/nvmenu
 if [[ -f $A/.ready ]]; then
  if [[ ${1:-} == --estado ]];then exec /usr/local/bin/menu status;fi
+ [[ -f $0 ]] || { echo 'Descarga el instalador a un archivo: curl -fsSLo install.sh https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh && sudo bash install.sh';exit 1; }
  T=$(mktemp -d)
  trap 'rm -rf -- "$T"' EXIT
  python3 - "$0" "$T/gateway.py" "$@" <<'UPDATE'
 import sys, pathlib
-force='--forzar' in sys.argv
 s=pathlib.Path(sys.argv[1]).read_text()
 g=s.split("\ncat > gateway.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(g,'gateway.py','exec')
 m=s.split("\ncat > menu.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(m,'menu.py','exec')
-for filename,body,known in [
- ('gateway.py',g,{'7f4ecf8dbac377a93e1c0df3fee92fa3039a05ce0ae721057ea4c0c10603cdc3','c492d8f6a5e7c89dcfc21df5092cd1da7eb69f5188c9982f6424973f0f6bc9d9','51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479','3bdc7253f250670cce6dc17f118180ab7aa1d6d400650dd2cebe250a193286d8'}),
- ('menu.py',m,{'cbde1a0e09c05df6644397ad8e125ba673bedfa6b86ab3f98be90638f1fb512f','1972edb09b02dcaa3fda61a80e72b1dfb6aa36d1c71f84690b32f07fb5612bd0','8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
- import hashlib
- old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
- if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
-  if not force: raise SystemExit('Cambios locales en '+filename+'. Se conserva tu versión. Usa --forzar para actualizar con copia.')
-  print('Aviso: '+filename+' local distinto; se reemplazará tras crear copia.')
+for filename,body in [('gateway.py',g),('menu.py',m)]:
  pathlib.Path(sys.argv[2]).with_name(filename).write_text(body+'\n')
 UPDATE
- if cmp -s "$T/gateway.py" "$A/gateway.py" && cmp -s "$T/menu.py" "$A/menu.py";then echo 'Ya actualizado';/usr/local/bin/menu status;exit 0;fi
+ if cmp -s "$T/gateway.py" "$A/gateway.py" && cmp -s "$T/menu.py" "$A/menu.py";then echo 'Ya actualizado';exit 0;fi
  backup=$(mktemp -d /root/nvmenu-prev.XXXXXXXX)
  cp -p "$A/gateway.py" "$A/menu.py" "$backup/"
  echo "Copia de seguridad: $backup"
  if cmp -s "$T/gateway.py" "$A/gateway.py";then
   install -m644 "$T/menu.py" "$A/menu.next"
   mv "$A/menu.next" "$A/menu.py"
-  if ! /usr/local/bin/menu status; then
+  if ! /usr/local/bin/menu status >/dev/null; then
    cp -p "$backup/menu.py" "$A/"
    echo 'Menú anterior restaurado';exit 1
   fi
@@ -80,7 +73,7 @@ for p in json.load(open('/opt/nvmenu/config.json'))['proxy']:
   while f.readline() not in (b'',b'\r\n'):pass
   if not f.readline().startswith(b'SSH-'):raise RuntimeError('SSH')
 CHECK
- /usr/local/bin/menu status
+ /usr/local/bin/menu status >/dev/null
  trap - ERR
  echo 'Actualización verificada · ejecuta menu'
  exit 0
@@ -109,10 +102,10 @@ cd "$T"
 curl -fsSL --retry 3 "https://dnstt.network/dnstt-server-linux-$arch" -o dns
 echo "$hash  dns" | sha256sum -c -
 if ! python3 -m pip --version >/dev/null 2>&1; then
- curl -fsSL --retry 3 https://bootstrap.pypa.io/pip/pip.pyz -o pip.pyz
- echo 'a1e3e6878955272f7daf728958b7a7f63b0439e5e1197c42aa5c1f0424eacf29  pip.pyz' | sha256sum -c - || { echo 'Instala python3-pip y repite';exit 1; }
- PIP=(python3 pip.pyz)
-else PIP=(python3 -m pip);fi
+ apt-get update -qq
+ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip
+fi
+PIP=(python3 -m pip)
 "${PIP[@]}" install --no-cache-dir --disable-pip-version-check --only-binary=:all: --target "$T/lib" asyncssh==2.25.0 wsproto==1.3.2
 cat > gateway.py <<'PY'
 import asyncio as a, base64, hashlib, hmac, ipaddress, os, re, secrets, socket, sqlite3, ssl, sys, time, uuid, json
@@ -421,7 +414,9 @@ if __name__=='__main__':a.run(serve())
 PY
 cat > menu.py <<'PY'
 from gateway import *
-import subprocess as sp,datetime,decimal
+import subprocess as sp,datetime,decimal,atexit
+def fixown():
+ sp.run(['chown','-R','nvmenu:nvmenu','/var/lib/nvmenu'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def ctl(*args):
  return sp.run(['systemctl',*args],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode==0
 color=sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os.environ
@@ -586,14 +581,20 @@ def applydns(ip,port,domain,ns_host):
 def dns():
  ip=next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None) or ipaddress.ip_address(conf['local'][0])
  port=conf.get('udp',53) if ip.version==4 else 53
+ zone=dnsenv().get('ZONE')
+ if zone and ctl('is-active','--quiet','nvdns'):
+  head('SLOWDNS FUNCIONANDO','1;92')
+  bar(ink('NS','37'),'1;92');print('   '+ink(zone,'1;97'))
+  bar(ink('Public Key','37'),'1;92');print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+  foot('1;92')
+  if ask('¿Cambiar la configuración? (s/N)').lower() not in ('s','si','sí'):return False
  while True:
   clear()
   head('CONFIGURAR SLOWDNS')
   bar('Escribe el subdominio para SlowDNS (el NS).')
   bar(ink('Ejemplo: dns.tudominio.com','90'))
-  bar(ink('Enter vacío para volver','90'))
   foot()
-  domain=ask('Subdominio NS').lower().rstrip('.')
+  domain=ask('Subdominio NS (Enter = volver)').lower().rstrip('.')
   if not domain:return False
   if not validhost(domain):
    bad('Dominio no válido. Debe ser como dns.tudominio.com');pause();continue
@@ -624,17 +625,34 @@ def dns():
 def updates():
  import tempfile,urllib.request
  url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
- head('ACTUALIZACIONES')
- bar('Descargando la versión de GitHub…')
+ head('ACTUALIZAR')
+ bar('Buscando la última versión en GitHub…')
  foot()
+ try:
+  with urllib.request.urlopen(url,timeout=20) as r:new=r.read().decode()
+  parts={f:new.split(f"\ncat > {f} <<'PY'\n",1)[1].split("\nPY\n",1)[0] for f in ('menu.py','gateway.py')}
+  for f,src in parts.items():compile(src,f,'exec')
+ except (OSError,IndexError,SyntaxError,UnicodeDecodeError) as e:
+  bad('No se pudo leer la versión de GitHub: '+str(e)[:80]);return
+ if all(parts[f].rstrip()==(base/f).read_text().rstrip() for f in parts):
+  ok('Ya tienes la última versión');return
+ head('HAY UNA VERSIÓN NUEVA','1;92')
+ bar('Se guarda copia de seguridad en /root.','1;92')
+ if parts['gateway.py'].rstrip()!=(base/'gateway.py').read_text().rstrip():
+  bar('Cambia el motor: los túneles se reinician unos segundos.','1;93')
+ else:bar('Solo cambia el menú: los túneles no se tocan.','1;92')
+ foot('1;92')
+ if ask('¿Actualizar ahora? (s/N)').lower() not in ('s','si','sí','y','yes'):return False
  with tempfile.TemporaryDirectory() as d:
   tmp=Path(d)/'install.sh'
-  with urllib.request.urlopen(url,timeout=20) as r:tmp.write_bytes(r.read())
-  if not tmp.stat().st_size:raise ValueError('respuesta vacía')
-  if ask('¿Actualizar ahora? (s/N)').lower() not in ('s','si','sí','y','yes'):return
-  if sp.run(['bash',str(tmp),'--actualizar']).returncode:
-   bad('No se aplicó; se conserva la versión anterior');return
- ok('Listo');pause()
+  tmp.write_text(new)
+  r=sp.run(['bash',str(tmp),'--actualizar'],capture_output=True,text=True)
+  if r.returncode:
+   bad('No se pudo actualizar; sigues con la versión anterior')
+   print('\n'.join((r.stdout+r.stderr).strip().splitlines()[-6:]));return
+ ok('Actualizado')
+ pause()
+ fixown()
  os.execv('/usr/local/bin/menu',['menu'])
 def askpassword():
  while True:
@@ -685,7 +703,7 @@ def created(u,password_):
   if zone and ctl('is-active','--quiet','nvdns'):
    bar(ink('NS','37'),'1;92');print('   '+ink(zone,'1;97'))
    bar(ink('Public Key','37'),'1;92');print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
-  else:bar(ink('Sin activar: usa la opción 4 del menú','1;93'),'1;92')
+  else:bar(ink('SlowDNS sin activar: opción 4 del menú','1;93'),'1;92')
  if profile=='all':
   bar('','1;92');bar(ink('Enlaces VLESS en Gestionar cuentas','90'),'1;92')
  foot('1;92')
@@ -745,9 +763,10 @@ def account(name):
   u=lookup(name)
   if not u:return
   show(u)
-  items=[('1','Cambiar tipo','','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB y días','','96'),('4','Reiniciar consumo','','93')]
-  if u['profile']=='all':items+=[('5','Ver enlaces VLESS','','92'),('6','Renovar UUID','','93')]
-  box('ACCIONES',items+[('7','Eliminar cuenta','','91'),('0','Volver','','90')])
+  items=[('1','Cambiar tipo','Todo, solo SSH o solo DNS','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB y días','límites nuevos desde hoy','96'),('4','Reiniciar consumo','pone los GB a cero','93'),
+   ('5','Reactivar cuenta' if not u['enabled'] else 'Suspender cuenta','corta las sesiones al instante' if u['enabled'] else 'vuelve a dejarla conectar','93')]
+  if u['profile']=='all':items+=[('6','Ver enlaces VLESS','TCP y WebSocket con TLS','92'),('7','Renovar UUID','invalida el enlace actual','93')]
+  box('ACCIONES',items+[('8','Eliminar cuenta','no se puede deshacer','91'),('0','Volver','','90')])
   k=ask('Acción')
   if k in ('0',''):return
   if k=='1':
@@ -767,23 +786,32 @@ def account(name):
   elif k=='4':
    if ask('Escribe SI para reiniciar el consumo').upper()!='SI':continue
    db.execute('update users set used=0 where name=?',(name,));ok('Consumo a cero')
-  elif k=='5' and u['profile']=='all':clear();profiles(u)
-  elif k=='6' and u['profile']=='all':
+  elif k=='5':
+   db.execute('update users set enabled=? where name=?',(0 if u['enabled'] else 1,name))
+   ok('Cuenta suspendida' if u['enabled'] else 'Cuenta reactivada')
+  elif k=='6' and u['profile']=='all':clear();profiles(u)
+  elif k=='7' and u['profile']=='all':
    if ask('Escribe SI para invalidar el UUID actual').upper()!='SI':continue
    db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name));ok('UUID renovado')
-  elif k=='7':
+  elif k=='8':
    if ask(f'Escribe "{name}" para eliminarla')==name:
     db.execute('delete from users where name=?',(name,));ok('Cuenta eliminada');pause();return
    warn('Eliminación cancelada')
   else:bad('Opción no válida')
   pause()
+def left(u):
+ st=status(u)
+ if st!='activa':return st
+ d=f"{max(1,int((u['expiry']-time.time()+86399)//86400))} días" if u['expiry'] else 'sin caducidad'
+ g=f"{u['used']/1e9:.1f}/{u['cap']/1e9:g} GB" if u['cap'] else f"{u['used']/1e9:.1f} GB usados"
+ return d+' · '+g
 def accounts():
  while True:
   clear()
   rows=list(db.execute('select * from users order by name'))
   if not rows:warn('No hay cuentas. Crea la primera con la opción 1.');return
-  items=[(str(i),u['name'],types[u['profile']]+' · '+status(u),'92' if status(u)=='activa' else '93') for i,u in enumerate(rows,1)]
-  box('CUENTAS',items+[('0','Volver','','90')])
+  items=[(str(i),u['name']+' · '+types[u['profile']],left(u),'92' if status(u)=='activa' else '91') for i,u in enumerate(rows,1)]
+  box(f'CUENTAS ({len(rows)})',items+[('0','Volver','','90')])
   k=ask('Número de cuenta')
   if k in ('0',''):return False
   if k.isdecimal() and 1<=int(k)<=len(rows):account(rows[int(k)-1]['name'])
@@ -791,81 +819,30 @@ def accounts():
 def action(k):
  clear()
  return {'1':newaccount,'2':accounts,'3':ports,'4':dns,'5':updates}[k]()
-options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Buscar actualizaciones','0':'Salir'}
-def memory():
- try:
-  with open('/proc/meminfo') as f:
-   m={line.split(':')[0]:int(line.split()[1]) for line in f}
-  total=m['MemTotal'];used=total-m['MemAvailable']
-  return round(100*used/total),round(used/1024),round(total/1024)
- except (OSError,ValueError,KeyError,ZeroDivisionError):return None
+options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Datos de conexión','4':'SlowDNS','5':'Actualizar','0':'Salir'}
+hints={'1':'usuario, GB y días','2':'editar, suspender, borrar','3':'IP, puertos y enlaces','4':'dominio NS y clave','5':'buscar versión nueva'}
 def render():
- import shutil
- if color:print('\033[2J\033[H',end='')
- width=max(28,min(94,shutil.get_terminal_size((80,24)).columns-1))
- wide=width>=69
- inner=width-2
- left=(inner-1)//2
- right=inner-1-left
- def edge(s):return ink(s,'38;5;39')
- def size(s):return len(re.sub(r'\x1b\[[\d;]*m','',s))
- def pad(s,n):
-  return s+' '*max(0,n-size(s))
- def fit(s,n):
-  return s if len(s)<=n else s[:max(0,n-1)]+'…'
- def center(s,n,c='─'):
-  gap=max(0,n-size(s))
-  return edge(c*(gap//2))+s+edge(c*(gap-gap//2))
- def row(s):
-  print(edge('│')+pad(s,inner)+edge('│'))
- def pair(x,y):
-  if wide:row(pad(x,left)+edge('│')+pad(y,right))
-  else:row(x);row(y)
- def divider(label,n):
-  return center(ink(' '+label+' ','1;96'),n)
- def field(label,value,n,style='1;97'):
-  lead=' '+ink('◆','96')+' '+ink(label.ljust(8),'37')+' '
-  return lead+ink(fit(value,n-size(lead)-1),style)
- def item(k,n):
-  c={'1':'92','4':'93','5':'91','0':'97'}.get(k,'96')
-  tag=' '+ink('[','90')+ink(k.rjust(2),'1;'+c)+ink(']','90')+' '
-  return tag+ink(fit(options[k],n-7),'97')
- dnsfile=base/'dns.env'
- dns=dict(line.split('=',1) for line in dnsfile.read_text().splitlines() if '=' in line) if dnsfile.is_file() else {}
- nameserver=dns.get('ZONE','')
+ clear()
  users=list(db.execute('select * from users'))
- count=sum(status(u)=='activa' for u in users)
- ip=address() or next(iter(conf['local']),'—')
- heading=' NV MENU  │  SSH + VLESS + SLOWDNS ' if width>=42 else ' NV MENU '
- print(edge('╭')+center(ink(heading,'1;97;48;5;24'),inner)+edge('╮'))
- l,r=(left,right) if wide else (inner,inner)
- port=lambda key:str(conf[key][-1])
- pair(field('IP',ip,l),field('CUENTAS',f'{count} / {len(users)} activas',r,'1;92'))
- pair(field('NS',nameserver or 'sin configurar',l),field('SSH',port('ssh')+'   TLS '+port('tls'),r,'93'))
- pair(field('PROXY','Payload '+port('proxy'),l,'93'),field('VLESS',port('vless'),r,'93'))
- mem=memory()
- if mem and inner>=36:
-  pct,used,total=mem
-  print(edge('├'+'─'*left+('┴' if wide else '─')+'─'*right+'┤'))
-  txt=f' {pct:3d}%   {used} / {total} MiB'
-  n=inner-len(txt)-10
-  if n>3:
-   filled=round(n*pct/100)
-   row('  RAM  '+ink('█'*filled,'92' if pct<80 else '93')+ink('░'*(n-filled),'90')+ink(txt,'97'))
- if wide:
-  print(edge('├')+divider('CUENTAS',left)+edge('┬' if mem else '┼')+divider('SLOWDNS',right)+edge('┤'))
-  for i,j in ((1,4),(2,5)):pair(item(str(i),left),item(str(j),right))
-  print(edge('├'+'─'*left+'┼'+'─'*right+'┤'))
-  pair(item('3',left),item('0',right))
-  print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
- else:
-  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,6))]:
-   print(edge('├')+divider(group,inner)+edge('┤'))
-   for i in nums:row(item(str(i),inner))
-  print(edge('├'+'─'*inner+'┤'))
-  row(item('0',inner))
-  print(edge('╰'+'─'*inner+'╯'))
+ live=[u for u in users if status(u)=='activa']
+ soon=[u['name'] for u in live if u['expiry'] and u['expiry']-time.time()<3*86400]
+ full=[u['name'] for u in live if u['cap'] and u['used']>=0.9*u['cap']]
+ zone=dnsenv().get('ZONE')
+ head('NV MENU')
+ line('Servidor',address() or 'sin IP pública','1;96')
+ up=ctl('is-active','--quiet','nvmenu')
+ line('Túneles','● activos' if up else '● CAÍDOS','1;92' if up else '1;91')
+ if not zone:line('SlowDNS','sin configurar','1;93')
+ elif ctl('is-active','--quiet','nvdns'):line('SlowDNS','● '+zone,'1;92')
+ else:line('SlowDNS','● CAÍDO','1;91')
+ line('Cuentas',f'{len(live)} activas de {len(users)}')
+ line('Tráfico',f"{sum(u['used'] for u in users)/1e9:.2f} GB gastados")
+ if soon:line('Caducan pronto',', '.join(soon),'1;93')
+ if full:line('Casi sin GB',', '.join(full),'1;93')
+ foot()
+ box('MENÚ',[(k,v,hints.get(k,''),{'1':'92','4':'93','0':'91'}.get(k,'96')) for k,v in options.items()])
 if __name__=='__main__':
+ atexit.register(fixown)
  if len(sys.argv)>1:ports();sys.exit()
  while True:
   try:
@@ -879,7 +856,6 @@ if __name__=='__main__':
   except Exception as e:bad('No se pudo completar: '+str(e))
   try:pause()
   except (EOFError,KeyboardInterrupt):break
-
 PY
 python3 -m py_compile gateway.py menu.py
 python3 - <<'PY'

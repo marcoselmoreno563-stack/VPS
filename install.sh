@@ -8,7 +8,7 @@ if [[ -f $A/.ready ]]; then
  if [[ ${1:-} == --estado ]];then exec /usr/local/bin/menu status;fi
  T=$(mktemp -d)
  trap 'rm -rf -- "$T"' EXIT
- python3 - "$0" "$T/gateway.py" <<'UPDATE'
+ python3 - "$0" "$T/gateway.py" "$@" <<'UPDATE'
 import sys, pathlib
 force='--forzar' in sys.argv
 s=pathlib.Path(sys.argv[1]).read_text()

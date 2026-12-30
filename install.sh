@@ -21,7 +21,7 @@ for filename,body,known in [
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
-  raise SystemExit('Cambios locales en '+filename+'. Se conserva tu versión.')
+  print('Aviso: versión local no reconocida de '+filename+'; se hará copia y se actualizará.')
  pathlib.Path(sys.argv[2]).with_name(filename).write_text(body+'\n')
 UPDATE
  if cmp -s "$T/gateway.py" "$A/gateway.py" && cmp -s "$T/menu.py" "$A/menu.py";then echo 'Ya actualizado';/usr/local/bin/menu status;exit 0;fi

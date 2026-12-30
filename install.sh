@@ -21,7 +21,7 @@ for filename,body,known in [
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
-  print('Aviso: versión local no reconocida de '+filename+'; se hará copia y se actualizará.')
+  raise SystemExit('Cambios locales en '+filename+'. Se conserva tu versión.')
  pathlib.Path(sys.argv[2]).with_name(filename).write_text(body+'\n')
 UPDATE
  if cmp -s "$T/gateway.py" "$A/gateway.py" && cmp -s "$T/menu.py" "$A/menu.py";then echo 'Ya actualizado';/usr/local/bin/menu status;exit 0;fi
@@ -493,6 +493,19 @@ def dns():
   raise ValueError('Error de dnstt. Configuración anterior restaurada')
  ctl('enable','nvdns')
  ports()
+def updates():
+ print('  Comprobando la versión publicada en GitHub...')
+ url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
+ tmp=pathlib.Path('/tmp/nvmenu-install.sh')
+ try:
+  import urllib.request
+  urllib.request.urlretrieve(url,tmp)
+  if not tmp.stat().st_size: raise ValueError('respuesta vacía')
+  print('  Instalador encontrado. Se hará copia de seguridad antes de actualizar.')
+  if input('  ¿Actualizar ahora? [s/N]: ').strip().lower() not in ('s','si','sí','y','yes'):return
+  rc=sp.run(['bash',str(tmp),'--actualizar']).returncode
+  print('  Actualización completada.' if rc==0 else '  La actualización no se aplicó; se conservó la versión anterior.')
+ except Exception as e: print('  No se pudo comprobar: '+str(e))
 def limits():
  v=input('GB decimales (vacío = ilimitados): ').strip().replace(',','.')
  d=input('Días desde ahora (vacío = sin caducidad): ').strip()
@@ -599,6 +612,7 @@ def action(k):
  if k=='5':
   if input('  Parar SlowDNS (SI): ')=='SI':ctl('disable','--now','nvdns')
   return
+ if k=='6':return updates()
  if k!='1':return
  profile=choose()
  if not profile:return
@@ -617,7 +631,7 @@ def action(k):
   print('  Clave pública SlowDNS:',(base/'dns.pub').read_text().strip())
   print('  SlowDNS:',(base/'dns.env').read_text().strip() if (base/'dns.env').exists() else 'Configura la opción 4')
  print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
-options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Detener SlowDNS','0':'Salir'}
+options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Detener SlowDNS','6':'Buscar actualizaciones','0':'Salir'}
 def memory():
  try:
   with open('/proc/meminfo') as f:
@@ -686,7 +700,7 @@ def render():
   pair(item('3',left),item('0',right))
   print(edge('╰'+'─'*left+'┴'+'─'*right+'╯'))
  else:
-  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,6))]:
+  for group,nums in [('CUENTAS',range(1,3)),('CONEXIONES',range(3,7))]:
    print(edge('├')+divider(group,inner)+edge('┤'))
    for i in nums:row(item(str(i),inner))
   print(edge('├'+'─'*inner+'┤'))
@@ -697,10 +711,10 @@ if __name__=='__main__':
  while True:
   try:
    render()
-   k=input(ink('  ▸ ','1;96')+ink('Opción [0–5]  ','1;97')).strip()
+   k=input(ink('  ▸ ','1;96')+ink('Opción [0–6]  ','1;97')).strip()
    if not k:continue
    if k=='0':break
-   if k not in options:print('  Selecciona un número del 0 al 5.')
+   if k not in options:print('  Selecciona un número del 0 al 6.')
    else:
     title(options[k])
     action(k)

@@ -10,6 +10,7 @@ if [[ -f $A/.ready ]]; then
  trap 'rm -rf -- "$T"' EXIT
  python3 - "$0" "$T/gateway.py" <<'UPDATE'
 import sys, pathlib
+force='--forzar' in sys.argv
 s=pathlib.Path(sys.argv[1]).read_text()
 g=s.split("\ncat > gateway.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(g,'gateway.py','exec')
@@ -21,7 +22,8 @@ for filename,body,known in [
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
-  raise SystemExit('Cambios locales en '+filename+'. Se conserva tu versión.')
+  if not force: raise SystemExit('Cambios locales en '+filename+'. Se conserva tu versión. Usa --forzar para actualizar con copia.')
+  print('Aviso: '+filename+' local distinto; se reemplazará tras crear copia.')
  pathlib.Path(sys.argv[2]).with_name(filename).write_text(body+'\n')
 UPDATE
  if cmp -s "$T/gateway.py" "$A/gateway.py" && cmp -s "$T/menu.py" "$A/menu.py";then echo 'Ya actualizado';/usr/local/bin/menu status;exit 0;fi

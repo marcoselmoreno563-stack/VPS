@@ -18,7 +18,7 @@ m=s.split("\ncat > menu.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(m,'menu.py','exec')
 for filename,body,known in [
  ('gateway.py',g,{'7f4ecf8dbac377a93e1c0df3fee92fa3039a05ce0ae721057ea4c0c10603cdc3','c492d8f6a5e7c89dcfc21df5092cd1da7eb69f5188c9982f6424973f0f6bc9d9','51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479','3bdc7253f250670cce6dc17f118180ab7aa1d6d400650dd2cebe250a193286d8'}),
- ('menu.py',m,{'1972edb09b02dcaa3fda61a80e72b1dfb6aa36d1c71f84690b32f07fb5612bd0','8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
+ ('menu.py',m,{'cbde1a0e09c05df6644397ad8e125ba673bedfa6b86ab3f98be90638f1fb512f','1972edb09b02dcaa3fda61a80e72b1dfb6aa36d1c71f84690b32f07fb5612bd0','8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()
  if old.rstrip('\n')!=body.rstrip('\n') and not any(hashlib.sha256(v.encode()).hexdigest() in known for v in (old,old.rstrip('\n'),old.rstrip('\n')+'\n')):
@@ -421,109 +421,274 @@ if __name__=='__main__':a.run(serve())
 PY
 cat > menu.py <<'PY'
 from gateway import *
-import subprocess as sp,getpass,datetime,decimal
+import subprocess as sp,datetime,decimal
 def ctl(*args):
- return sp.run(['systemctl',*args]).returncode==0
+ return sp.run(['systemctl',*args],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode==0
 color=sys.stdout.isatty() and os.getenv('TERM')!='dumb' and 'NO_COLOR' not in os.environ
 def ink(s,c='36'):
  return f'\033[{c}m{s}\033[0m' if color else str(s)
-def title(t):
- import shutil
- n=min(74,shutil.get_terminal_size((80,24)).columns-3)
- print('\n'+ink('  ◆ '+t,'1;96'))
- print(ink('  '+'─'*max(1,n),'38;5;39'))
 def clear():
- if color: print('\033[2J\033[H',end='')
-def line(k,v):
- print(f'  {k:<19} {v}')
+ if color: print('\033[2J\033[H',end='',flush=True)
+def width():
+ import shutil
+ return max(30,min(60,shutil.get_terminal_size((80,24)).columns-2))
+def plain(s):
+ return len(re.sub(r'\x1b\[[\d;]*m','',s))
+def head(t,c='38;5;39'):
+ print('\n'+ink('╭─',c)+ink(f' {t} ','1;97;48;5;24')+ink('─'*max(1,width()-len(t)-5),c))
+def foot(c='38;5;39'):
+ print(ink('╰'+'─'*(width()-2),c))
+def bar(s='',c='38;5;39'):
+ print(ink('│',c)+'  '+s)
+def line(k,v,c='1;97'):
+ bar(ink(k.ljust(12),'37')+ink(v,c))
+def box(t,items):
+ n=width()-2
+ print('\n'+ink('╭','38;5;39')+ink(f' {t} '.center(n,'─'),'1;96')+ink('╮','38;5;39'))
+ for key,name,desc,c in items:
+  text=' '+ink(f'[{key}]','1;'+c)+' '+ink(name,'1;97')
+  room=n-plain(text)-4
+  if desc and room>4:text+=ink(' · ','90')+ink(desc if len(desc)<=room else desc[:room-1]+'…','37')
+  print(ink('│','38;5;39')+text+' '*max(0,n-plain(text))+ink('│','38;5;39'))
+  if desc and room<len(desc):
+   extra='     '+desc[:n-6]
+   print(ink('│','38;5;39')+ink(extra,'37')+' '*max(0,n-len(extra))+ink('│','38;5;39'))
+ print(ink('╰'+'─'*n+'╯','38;5;39'))
+def ask(t):
+ return input('  '+ink('▸ ','1;96')+ink(t+': ','1;97')).strip()
+def ok(t):print('  '+ink('✔ '+t,'1;92'))
+def bad(t):print('  '+ink('✘ '+t,'1;91'))
+def warn(t):print('  '+ink('! '+t,'1;93'))
+def pause():
+ if sys.stdin.isatty():input(ink('\n  Pulsa Enter para continuar… ','90'))
 def address():
  return conf.get('public') or next((x for x in conf['local'] if ipaddress.ip_address(x).is_global and ':' not in x),'')
 def ports():
- title('Puertos de conexión')
- line('Servidor',address() or 'Consulta la IP pública en tu proveedor')
- for k,n in [('ssh','SSH directo'),('proxy','SSH proxy payload'),('tls','SSH TLS'),('vless','VLESS TCP/WSS')]:
-  ports=conf[k]
-  line(n,ink(ports[-1],'1;32')+(f'   (local {ports[0]})' if len(ports)>1 else ''))
- if conf.get('udp'):line('DNSTT UDP',str(address())+':'+str(conf['udp']))
- print('\n  '+ink('Usa el puerto público de cada fila.','1;36'))
-def dns():
- title('Configurar SlowDNS')
- ip=address()
- print('  '+ink('PASO 1','1;96')+' · Crea un registro tipo A')
- print('             Nombre: ns2.example.com')
- print('             Apunta a: '+ink(ip or 'IP pública del VPS','1;92'))
- print('             Proxy: '+ink('DNS only / nube gris','1;93'))
- print('\n')
- print('  '+ink('PASO 2','1;96')+' · Crea un registro tipo NS')
- print('             Nombre: el subdominio que pondrás en NPV')
- print('             Destino: ns2.example.com (el registro A anterior)')
- print('\n')
- domain=input('Subdominio del registro NS (este es el que va en NPV): ').strip().lower().rstrip('.')
- if not domain:return
- if len(domain)>200 or len(domain.split('.'))<3 or any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in domain.split('.')):raise ValueError('Dominio inválido')
- parent='.'.join(domain.split('.')[-2:])
- ns_host=input(f'Host para el registro A (Enter = ns2.{parent}): ').strip().lower().rstrip('.') or f'ns2.{parent}'
- if '.' not in ns_host:raise ValueError('El host A debe ser un nombre completo')
- print('\n  '+ink('REGISTRO A','1;96')+f'  Nombre: {ns_host}  →  IPv4: {ip}')
- print('  Proxy: '+ink('DNS only (nube gris)','1;93'))
- print('  '+ink('REGISTRO NS','1;96')+f'  Nombre: {domain}  →  destino: {ns_host}')
- print('  En NPV usarás: '+ink(domain,'1;92')+' (no el nombre del registro A)')
- ip=next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None)
- if ip is None: ip=ipaddress.ip_address(conf['local'][0])
- default=conf.get('udp',53) if ip.version==4 else 53
- port=default
- if not 1<=port<=65535:raise ValueError
+ head('PUERTOS DE CONEXIÓN')
+ line('Servidor',address() or 'consulta tu proveedor','1;96')
+ bar()
+ for k,n in [('ssh','SSH'),('proxy','Payload'),('tls','TLS'),('vless','VLESS')]:
+  line(n,str(conf[k][-1]),'1;92')
+ zone=dnsenv().get('ZONE')
+ if zone:
+  bar();bar(ink('SLOWDNS','1;96'))
+  bar(ink('NS','37'));print('   '+ink(zone,'1;97'))
+  bar(ink('Public Key','37'));print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+ foot()
+def dnsenv():
+ p=base/'dns.env'
+ return dict(x.split('=',1) for x in p.read_text().splitlines() if '=' in x) if p.is_file() else {}
+RESOLVERS4=[('1.1.1.1',53),('8.8.8.8',53),('9.9.9.9',53)]
+RESOLVERS6=[('2606:4700:4700::1111',53),('2001:4860:4860::8888',53)]
+def skipname(d,i):
+ while d[i]:
+  if d[i]>=192:return i+2
+  i+=d[i]+1
+ return i+1
+def dnsquery(name,kind,server):
+ ident=secrets.token_bytes(2)
+ q=b''.join(bytes([len(x)])+x.encode() for x in name.split('.'))+b'\0'
+ packet=ident+b'\1\0\0\1\0\0\0\0\0\0'+q+kind.to_bytes(2,'big')+b'\0\1'
+ try:
+  with socket.socket(socket.AF_INET6 if ':' in server[0] else socket.AF_INET,socket.SOCK_DGRAM) as s:
+   s.settimeout(5);s.connect(server);s.send(packet)
+   d=s.recv(4096)
+  if d[:2]!=ident:return []
+  i=12
+  for _ in range(int.from_bytes(d[4:6],'big')):i=skipname(d,i)+4
+  out=[]
+  for _ in range(int.from_bytes(d[6:8],'big')):
+   i=skipname(d,i)
+   t=int.from_bytes(d[i:i+2],'big');n=int.from_bytes(d[i+8:i+10],'big')
+   out.append((t,d[i+10:i+10+n]));i+=10+n
+  return out
+ except (OSError,IndexError):return []
+def checkzone(sock,domain,resolvers):
+ """Escucha en el puerto DNS y pide a resolvers públicos un nombre aleatorio de la zona.
+ Devuelve (llegó la consulta al VPS, volvió la respuesta)."""
+ import threading
+ token='nv'+secrets.token_hex(8)
+ nonce=secrets.token_hex(8).encode()
+ arrived=threading.Event();stop=threading.Event()
+ def answer():
+  sock.settimeout(0.3)
+  while not stop.is_set():
+   try:
+    d,peer=sock.recvfrom(4096)
+    if len(d)<17 or d[2]&0x80:continue
+    end=skipname(d,12)+4
+    if token.encode() not in d[12:end].lower():continue
+    arrived.set()
+    txt=d[end-4:end-2]==b'\0\x10'
+    rr=b'\xc0\x0c\0\x10\0\1\0\0\0\0'+(len(nonce)+1).to_bytes(2,'big')+bytes([len(nonce)])+nonce if txt else b''
+    sock.sendto(d[:2]+b'\x84\0\0\1'+(b'\0\1' if txt else b'\0\0')+b'\0\0\0\0'+d[12:end]+rr,peer)
+   except (OSError,IndexError):pass
+ t=threading.Thread(target=answer,daemon=True);t.start()
+ back=False
+ try:
+  for server in resolvers:
+   if any(k==16 and nonce in v for k,v in dnsquery(f'{token}.{domain}',16,server)):
+    back=True;break
+ finally:
+  stop.set();t.join()
+ return arrived.is_set(),back
+def validhost(x):
+ return len(x)<=200 and len(x.split('.'))>=3 and all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',p) for p in x.split('.'))
+def applydns(ip,port,domain,ns_host):
+ """Comprueba la delegación y solo guarda la configuración si funciona."""
  bind=f'[{ip}]' if ip.version==6 else str(ip)
  path=base/'dns.env'
  old=path.read_text() if path.exists() else ''
- if old:(base/'dns.prev').write_text(old)
- if not old or f'LISTEN={bind}:{port}\n' not in old:
-  with socket.socket(socket.AF_INET6 if ip.version==6 else socket.AF_INET,socket.SOCK_DGRAM) as s:s.bind((str(ip),port))
- path.write_text(f'LISTEN={bind}:{port}\nZONE={domain}\n')
- ok=ctl('restart','nvdns')
- time.sleep(1)
- if not ok or not ctl('is-active','--quiet','nvdns'):
-  ctl('stop','nvdns')
-  if old:path.write_text(old);ctl('start','nvdns')
-  else:path.unlink()
-  raise ValueError('Error de dnstt. Configuración anterior restaurada')
- ctl('enable','nvdns')
- ports()
-def updates():
- print('  Comprobando la versión publicada en GitHub...')
- url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
- tmp=Path('/tmp/nvmenu-install.sh')
+ running=ctl('is-active','--quiet','nvdns')
+ saved=False
+ resolvers=RESOLVERS6 if ip.version==6 else RESOLVERS4
+ if running:ctl('stop','nvdns')
  try:
-  import urllib.request
-  urllib.request.urlretrieve(url,tmp)
-  if not tmp.stat().st_size: raise ValueError('respuesta vacía')
-  print('  Instalador encontrado. Se hará copia de seguridad antes de actualizar.')
-  if input('  ¿Actualizar ahora? [s/N]: ').strip().lower() not in ('s','si','sí','y','yes'):return
-  rc=sp.run(['bash',str(tmp),'--actualizar']).returncode
-  print('  Actualización completada.' if rc==0 else '  La actualización no se aplicó; se conservó la versión anterior.')
- except Exception as e: print('  No se pudo comprobar: '+str(e))
+  print('\n  '+ink('Comprobando tu configuración (hasta 30 s)…','1;96'))
+  public=address()
+  found=[]
+  for server in resolvers:
+   found=[socket.inet_ntoa(v) for t,v in dnsquery(ns_host,1,server) if t==1 and len(v)==4]
+   if found:break
+  if not found:bad(f'Registro A: {ns_host} no existe todavía')
+  elif public and ':' not in public and public not in found:bad(f'Registro A: apunta a {", ".join(found)} y debe ser {public}')
+  else:ok('Registro A correcto')
+  try:
+   with socket.socket(socket.AF_INET6 if ip.version==6 else socket.AF_INET,socket.SOCK_DGRAM) as sock:
+    sock.bind((str(ip),port))
+    arrived,back=checkzone(sock,domain,resolvers)
+  except OSError:
+   bad(f'El puerto UDP {port} está ocupado por otro programa');return False
+  if not arrived:
+   bad('La consulta de prueba NO llegó a este VPS')
+   warn(f'Revisa el NS: {domain} → {ns_host}')
+   warn(f'Abre el puerto UDP {port} en el firewall del proveedor')
+   warn('Si acabas de crear los registros, espera unos minutos')
+   return False
+  ok('Registro NS correcto: la consulta llegó al VPS')
+  if not back:
+   bad('La respuesta no volvió (firewall o NAT)');return False
+  ok('La respuesta vuelve correctamente')
+  path.write_text(f'LISTEN={bind}:{port}\nZONE={domain}\n')
+  started=ctl('restart','nvdns')
+  time.sleep(1)
+  if not started or not ctl('is-active','--quiet','nvdns'):
+   bad('El servicio SlowDNS no arrancó');return False
+  ctl('enable','nvdns')
+  saved=True
+  return True
+ finally:
+  if not saved:
+   ctl('stop','nvdns')
+   if old:path.write_text(old)
+   else:path.unlink(missing_ok=True)
+   if running:ctl('start','nvdns')
+def dns():
+ ip=next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None) or ipaddress.ip_address(conf['local'][0])
+ port=conf.get('udp',53) if ip.version==4 else 53
+ while True:
+  clear()
+  head('CONFIGURAR SLOWDNS')
+  bar('Escribe el subdominio para SlowDNS (el NS).')
+  bar(ink('Ejemplo: dns.tudominio.com','90'))
+  bar(ink('Enter vacío para volver','90'))
+  foot()
+  domain=ask('Subdominio NS').lower().rstrip('.')
+  if not domain:return False
+  if not validhost(domain):
+   bad('Dominio no válido. Debe ser como dns.tudominio.com');pause();continue
+  parent='.'.join(domain.split('.')[-2:])
+  ns_host=ask(f'Host del registro A (Enter = ns2.{parent})').lower().rstrip('.') or f'ns2.{parent}'
+  if not validhost(ns_host) or ns_host==domain or ns_host.endswith('.'+domain):
+   bad('El host A debe ser otro nombre, fuera del subdominio NS');pause();continue
+  head('CREA ESTOS 2 REGISTROS DNS','38;5;214')
+  bar(ink('1) Tipo A','1;93'),'38;5;214')
+  bar('   Nombre:  '+ink(ns_host,'1;97'),'38;5;214')
+  bar('   IPv4:    '+ink(address() or 'IP pública del VPS','1;92'),'38;5;214')
+  bar('   Proxy:   '+ink('DNS only (nube gris)','1;93'),'38;5;214')
+  bar('',  '38;5;214')
+  bar(ink('2) Tipo NS','1;93'),'38;5;214')
+  bar('   Nombre:  '+ink(domain,'1;97'),'38;5;214')
+  bar('   Destino: '+ink(ns_host,'1;97'),'38;5;214')
+  foot('38;5;214')
+  if ask('Enter cuando estén creados (0 = salir)')=='0':return False
+  if applydns(ip,port,domain,ns_host):break
+  print('\n  '+ink(' NO ESTÁ BIEN CONFIGURADO ','1;97;41'))
+  if ask('Enter para configurar de nuevo (0 = salir)')=='0':return False
+ head('SLOWDNS FUNCIONANDO','1;92')
+ bar(ink('NS','37'),'1;92')
+ print('   '+ink(domain,'1;97'))
+ bar(ink('Public Key','37'),'1;92')
+ print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+ foot('1;92')
+def updates():
+ import tempfile,urllib.request
+ url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
+ head('ACTUALIZACIONES')
+ bar('Descargando la versión de GitHub…')
+ foot()
+ with tempfile.TemporaryDirectory() as d:
+  tmp=Path(d)/'install.sh'
+  with urllib.request.urlopen(url,timeout=20) as r:tmp.write_bytes(r.read())
+  if not tmp.stat().st_size:raise ValueError('respuesta vacía')
+  if ask('¿Actualizar ahora? (s/N)').lower() not in ('s','si','sí','y','yes'):return
+  if sp.run(['bash',str(tmp),'--actualizar']).returncode:
+   bad('No se aplicó; se conserva la versión anterior');return
+ ok('Listo');pause()
+ os.execv('/usr/local/bin/menu',['menu'])
+def askpassword():
+ while True:
+  p=ask('Contraseña')
+  if 1<=len(p)<=128:return p
+  bad('No puede estar vacía (máximo 128)')
 def limits():
- v=input('GB decimales (vacío = ilimitados): ').strip().replace(',','.')
- d=input('Días desde ahora (vacío = sin caducidad): ').strip()
- n=int(decimal.Decimal(v)*10**9) if v else 0
- if (v and not 1<=n<=10**18) or (d and not 1<=int(d)<=36500):raise ValueError('Límite inválido')
- return n,int(time.time())+86400*int(d) if d else 0
-def password():
- p=input('  Contraseña visible: ')
- if not 1<=len(p)<=128:raise ValueError('La contraseña no puede estar vacía')
- return p
+ while True:
+  v=ask('GB de datos (Enter = ilimitado)').replace(',','.')
+  try:
+   n=int(decimal.Decimal(v)*10**9) if v else 0
+   if not v or 1<=n<=10**18:break
+  except (ArithmeticError,ValueError):pass
+  bad('Escribe un número, por ejemplo 10 o 2.5')
+ while True:
+  d=ask('Días de duración (Enter = sin caducidad)')
+  if not d:return n,0
+  if d.isdecimal() and 1<=int(d)<=36500:return n,int(time.time())+86400*int(d)
+  bad('Escribe un número de días, por ejemplo 30')
+def expires(u):
+ return datetime.datetime.fromtimestamp(u['expiry']).strftime('%d/%m/%Y %H:%M') if u['expiry'] else 'Nunca'
 def show(u):
  st=status(u)
- print('\n  '+ink(u['name'],'1;37')+'  '+ink(st.upper(),'32' if st=='activa' else '33'))
- line('Perfil',types[u['profile']])
- line('Clave SSH/DNS','No recuperable · opción 2 para cambiarla')
+ head(u['name'].upper())
+ line('Estado',st.upper(),'1;92' if st=='activa' else '1;93')
+ line('Tipo',types[u['profile']])
  cap=u['cap']
- limit=f'{cap/1e9:g} GB' if cap else 'sin límite'
- line('Consumo',f"{u['used']:,} bytes / {limit}")
+ line('Consumo',f"{u['used']/1e9:.2f} GB de "+(f'{cap/1e9:g} GB' if cap else '∞'))
  if cap:
   n=min(24,int(24*u['used']/cap))
-  line('Cuota',ink('█'*n+'░'*(24-n))+' '+f"{100*u['used']/cap:.1f}%")
- line('Vencimiento',datetime.datetime.fromtimestamp(u['expiry'],datetime.timezone.utc).strftime('%d/%m/%Y %H:%M UTC') if u['expiry'] else 'Sin caducidad')
+  line('',ink('█'*n,'92')+ink('░'*(24-n),'90')+f" {100*u['used']/cap:.0f}%")
+ line('Caduca',expires(u))
+ foot()
+def created(u,password_):
+ profile=u['profile']
+ head('CUENTA CREADA','1;92')
+ line('Usuario',u['name'])
+ line('Contraseña',password_,'1;93')
+ line('Tipo',types[profile])
+ line('Datos',f"{u['cap']/1e9:g} GB" if u['cap'] else 'Ilimitados')
+ line('Caduca',expires(u))
+ if profile in ('all','ssh'):
+  bar('','1;92');bar(ink('PUERTOS SSH','1;96'),'1;92')
+  for k,n in [('ssh','Directo'),('proxy','Payload'),('tls','TLS')]:line(n,str(conf[k][-1]))
+ if profile in ('all','dns'):
+  bar('','1;92');bar(ink('SLOWDNS','1;96'),'1;92')
+  zone=dnsenv().get('ZONE')
+  if zone and ctl('is-active','--quiet','nvdns'):
+   bar(ink('NS','37'),'1;92');print('   '+ink(zone,'1;97'))
+   bar(ink('Public Key','37'),'1;92');print('   '+ink((base/'dns.pub').read_text().strip(),'1;93'))
+  else:bar(ink('Sin activar: usa la opción 4 del menú','1;93'),'1;92')
+ if profile=='all':
+  bar('','1;92');bar(ink('Enlaces VLESS en Gestionar cuentas','90'),'1;92')
+ foot('1;92')
 def profiles(u):
  host=address()
  from cryptography import x509
@@ -533,102 +698,99 @@ def profiles(u):
   names=[n for n in san.get_values_for_type(x509.DNSName) if '*' not in n and n!='nvmenu.local']
   if names:host=names[0]
  except x509.ExtensionNotFound:pass
- title('VLESS · datos privados')
- line('UUID',u['token'])
- line('Puerto',conf['vless'][-1])
+ head('VLESS · '+u['name'])
+ line('UUID','')
+ print(u['token'])
+ line('Puerto',str(conf['vless'][-1]))
+ foot()
  if not host:
-  print('  Usa tu IP pública o el dominio del certificado como destino.')
-  return
+  warn('No hay IP pública ni dominio para crear los enlaces');return
  from urllib.parse import quote
  dest=quote(host,safe='.-')
- head=f"vless://{u['token']}@{dest}:{conf['vless'][-1]}?encryption=none&security=tls"
- if not re.fullmatch('[0-9.]+',dest):head+='&sni='+dest
+ link=f"vless://{u['token']}@{dest}:{conf['vless'][-1]}?encryption=none&security=tls"
+ if not re.fullmatch('[0-9.]+',dest):link+='&sni='+dest
  for label,params in [('TCP','type=tcp'),('WebSocket','type=ws&path=%2Fvless')]:
-  print('\n  '+ink(label+' + TLS','1;36')+'\n'+head+'&'+params+'#'+u['name']+'-'+label)
- print('\n  Verifica el destino y el certificado antes de importar.')
- print('  Con certificado propio, configura la confianza en el cliente.')
+  print('\n  '+ink(label+' + TLS','1;96')+'\n'+link+'&'+params+'#'+u['name']+'-'+label)
+ warn('Con certificado propio, activa la confianza en tu app')
 def choose():
- title('Tipo de cuenta')
- print('  '+ink('[1]','1;96')+' '+ink('Todo','1;97')+' · SSH, proxy, TLS, SlowDNS y VLESS')
- print('  '+ink('[2]','1;96')+' '+ink('Solo SSH','1;97')+' · directo, proxy y TLS')
- print('  '+ink('[3]','1;96')+' '+ink('Solo DNS','1;97')+' · SSH dentro de SlowDNS')
- print('  '+ink('[0]','90')+' Volver\n')
+ box('TIPO DE CUENTA',[('1','Todo','SSH, proxy, TLS, SlowDNS y VLESS','92'),
+  ('2','Solo SSH','directo, proxy y TLS','96'),
+  ('3','Solo DNS','SSH dentro de SlowDNS','93'),
+  ('0','Volver','','91')])
  while True:
-  pick=input('  Perfil › ').strip()
+  pick=ask('Perfil')
   if pick in ('0',''):return None
   if pick in ('1','2','3'):return ('all','ssh','dns')[int(pick)-1]
-  print('  Escribe 1, 2 o 3. Para cancelar, 0.')
+  bad('Escribe 1, 2, 3 o 0')
+def newaccount():
+ profile=choose()
+ if not profile:return False
+ clear()
+ head('NUEVA CUENTA · '+types[profile])
+ bar(ink('Usuario: empieza por letra · a-z 0-9 _ -','90'))
+ foot()
+ while True:
+  name=ask('Usuario (Enter = volver)')
+  if not name:return False
+  if not re.fullmatch('[a-z][a-z0-9_-]{0,30}',name) or name=='root':bad('Usuario no válido (usa minúsculas)')
+  elif lookup(name):bad('Ese usuario ya existe')
+  else:break
+ p=askpassword()
+ create(name,p,*limits(),profile=profile)
+ clear()
+ created(lookup(name),p)
 def account(name):
  while True:
   clear()
   u=lookup(name)
   if not u:return
-  title('FICHA DE CUENTA')
   show(u)
-  print('\n  [1] Cambiar perfil\n  [2] Cambiar contraseña\n  [3] Cambiar GB y días\n  [4] Reiniciar consumo')
-  if u['profile']=='all':print('  [5] UUID y enlaces VLESS\n  [6] Renovar UUID')
-  print(ink('  [7] Eliminar cuenta','91')+'\n  [0] Volver a la lista')
-  k=input('  Acción › ').strip()
+  items=[('1','Cambiar tipo','','96'),('2','Cambiar contraseña','','96'),('3','Cambiar GB y días','','96'),('4','Reiniciar consumo','','93')]
+  if u['profile']=='all':items+=[('5','Ver enlaces VLESS','','92'),('6','Renovar UUID','','93')]
+  box('ACCIONES',items+[('7','Eliminar cuenta','','91'),('0','Volver','','90')])
+  k=ask('Acción')
   if k in ('0',''):return
   if k=='1':
    profile=choose()
-   if profile and profile!=u['profile']:
-    db.execute('update users set profile=?,token=? where name=?',(profile,str(uuid.uuid4()),name))
-    print('  Perfil actualizado. Se cierran las sesiones y se invalida el UUID anterior.')
+   if not profile or profile==u['profile']:continue
+   db.execute('update users set profile=?,token=? where name=?',(profile,str(uuid.uuid4()),name))
+   ok('Tipo cambiado. Sesiones cerradas y UUID renovado')
   elif k=='2':
    salt=secrets.token_bytes(16)
-   p=password()
+   p=askpassword()
    db.execute('update users set salt=?,digest=? where name=?',(salt,digest(p,salt),name))
-   print('  Contraseña nueva:',p)
+   ok('Contraseña nueva: '+p)
   elif k=='3':
-   print('  Sustituye ambos límites. Los días cuentan desde ahora.')
+   warn('Sustituye ambos límites; los días cuentan desde hoy')
    db.execute('update users set cap=?,expiry=? where name=?',(*limits(),name))
+   ok('Límites actualizados')
   elif k=='4':
-   if input('  Reiniciar consumo (SI): ')=='SI':db.execute('update users set used=0 where name=?',(name,))
-  elif k=='5' and u['profile']=='all':profiles(u)
+   if ask('Escribe SI para reiniciar el consumo').upper()!='SI':continue
+   db.execute('update users set used=0 where name=?',(name,));ok('Consumo a cero')
+  elif k=='5' and u['profile']=='all':clear();profiles(u)
   elif k=='6' and u['profile']=='all':
-   if input('  Invalidar UUID anterior (SI): ')=='SI':db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name))
+   if ask('Escribe SI para invalidar el UUID actual').upper()!='SI':continue
+   db.execute('update users set token=? where name=?',(str(uuid.uuid4()),name));ok('UUID renovado')
   elif k=='7':
-   if input('  Repite el usuario para eliminar: ')==name:
-    db.execute('delete from users where name=?',(name,));print('  Cuenta eliminada.');return
-   print('  Eliminación cancelada.')
-  else:print('  Elige una de las acciones disponibles.')
+   if ask(f'Escribe "{name}" para eliminarla')==name:
+    db.execute('delete from users where name=?',(name,));ok('Cuenta eliminada');pause();return
+   warn('Eliminación cancelada')
+  else:bad('Opción no válida')
+  pause()
 def accounts():
  while True:
   clear()
   rows=list(db.execute('select * from users order by name'))
-  if not rows:print('  No hay cuentas. Usa 1 para crear la primera.');return
-  for i,u in enumerate(rows,1):
-   print(ink(f'  [{i:2}] ','96')+ink(u['name'],'1;97')+' · '+types[u['profile']]+' · '+status(u))
-  k=input('\n  Número de cuenta · 0 volver › ').strip()
-  if k in ('0',''):return
+  if not rows:warn('No hay cuentas. Crea la primera con la opción 1.');return
+  items=[(str(i),u['name'],types[u['profile']]+' · '+status(u),'92' if status(u)=='activa' else '93') for i,u in enumerate(rows,1)]
+  box('CUENTAS',items+[('0','Volver','','90')])
+  k=ask('Número de cuenta')
+  if k in ('0',''):return False
   if k.isdecimal() and 1<=int(k)<=len(rows):account(rows[int(k)-1]['name'])
-  else:print('  Número fuera de la lista.')
+  else:bad('Número fuera de la lista');pause()
 def action(k):
  clear()
- if k=='2':return accounts()
- if k=='3':return ports()
- if k=='4':return dns()
- if k=='5':return updates()
- if k!='1':return
- profile=choose()
- if not profile:return
- if profile in ('dns','all') and not ctl('is-active','--quiet','nvdns'):
-  print('  SlowDNS está inactivo. Configúralo en la opción 4.')
- print('  Usuario desde una letra · a-z, 0-9, _ o -')
- name=input('  Usuario (Enter para volver): ').strip()
- if not name:return
- if lookup(name):raise ValueError('Ya existe')
- p=password()
- create(name,p,*limits(),profile=profile)
- show(lookup(name))
- print('  Usuario:',name,'  Contraseña:',p)
- if profile!='dns':print('  SSH:',address(),conf['ssh'][-1],'  Proxy:',conf['proxy'][-1],'  TLS:',conf['tls'][-1])
- if profile in ('dns','all'):
-  print('  Clave pública SlowDNS:',(base/'dns.pub').read_text().strip())
-  env=dict(x.split('=',1) for x in (base/'dns.env').read_text().splitlines() if '=' in x) if (base/'dns.env').exists() else {}
-  print('  Dominio SlowDNS:',env.get('ZONE','Configura la opción 4'))
- print(ink('  Cuenta creada. Gestiona sus datos en la opción 2.','92'))
+ return {'1':newaccount,'2':accounts,'3':ports,'4':dns,'5':updates}[k]()
 options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Puertos y claves','4':'Configurar SlowDNS','5':'Buscar actualizaciones','0':'Salir'}
 def memory():
  try:
@@ -679,9 +841,8 @@ def render():
  l,r=(left,right) if wide else (inner,inner)
  port=lambda key:str(conf[key][-1])
  pair(field('IP',ip,l),field('CUENTAS',f'{count} / {len(users)} activas',r,'1;92'))
- pair(field('NS',nameserver,l),field('SSH',port('ssh')+'   TLS '+port('tls'),r,'93'))
- udp=dns.get('LISTEN','').rsplit(':',1)[-1]
- pair(field('PROXY','Payload '+port('proxy'),l,'93'),field('VLESS',port('vless')+('   UDP '+udp if udp else ''),r,'93'))
+ pair(field('NS',nameserver or 'sin configurar',l),field('SSH',port('ssh')+'   TLS '+port('tls'),r,'93'))
+ pair(field('PROXY','Payload '+port('proxy'),l,'93'),field('VLESS',port('vless'),r,'93'))
  mem=memory()
  if mem and inner>=36:
   pct,used,total=mem
@@ -712,15 +873,12 @@ if __name__=='__main__':
    k=input(ink('  ▸ ','1;96')+ink('Opción [0–5]  ','1;97')).strip()
    if not k:continue
    if k=='0':break
-   if k not in options:print('  Selecciona un número del 0 al 5.')
-   else:
-    clear(); title(options[k])
-    action(k)
+   if k not in options:bad('Elige un número del 0 al 5')
+   elif action(k) is False:continue
   except (EOFError,KeyboardInterrupt):break
-  except Exception as e:print(ink('  No se pudo completar: '+str(e),'31'))
-  if sys.stdin.isatty():
-   try:input('\n  Pulsa Enter para volver al menú… ')
-   except (EOFError,KeyboardInterrupt):break
+  except Exception as e:bad('No se pudo completar: '+str(e))
+  try:pause()
+  except (EOFError,KeyboardInterrupt):break
 
 PY
 python3 -m py_compile gateway.py menu.py

@@ -56,7 +56,7 @@ BACK
  mv "$A/gateway.next" "$A/gateway.py"
  install -m644 "$T/menu.py" "$A/menu.next"
  mv "$A/menu.next" "$A/menu.py"
- sed -i '/^ExecStart=\/opt\/nvmenu\/dns /s/ 127\.0\.0\.1:/ 127.0.0.2:/' "$dnsunit"
+ sed -i '/^ExecStart=\/opt\/nvmenu\/dns /s/ 127\.0\.0\.1:/ 127.0.0.2:/;/^StandardError=null$/d' "$dnsunit"
  grep -q '^ExecStart=/opt/nvmenu/dns .* 127\.0\.0\.2:' "$dnsunit"
  systemctl daemon-reload
  systemctl restart nvmenu
@@ -188,14 +188,87 @@ async def dest(host,port):
  async with a.timeout(12):
   for fam,_,_,_,addr in await a.get_running_loop().getaddrinfo(host,port,type=socket.SOCK_STREAM):
    ip=ipaddress.ip_address(addr[0])
-   if not ip.is_global or ip.is_multicast or ip.is_reserved or str(ip) in conf['local']:continue
-   if fam==socket.AF_INET6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo):continue
+   if not allowed(ip):continue
    try:return await a.open_connection(str(ip),port,family=fam)
    except OSError:pass
  raise ValueError
 active={}
 ssh_sessions={}
 vless_ips={}
+UDPGW={7300,7200,7100,7555}
+def allowed(ip):
+ if not ip.is_global or ip.is_multicast or ip.is_reserved or str(ip) in conf['local']:return False
+ return not (ip.version==6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo))
+def dnsgw():
+ try:
+  for l in open('/etc/resolv.conf'):
+   p=l.split()
+   if len(p)>1 and p[0]=='nameserver':
+    ip=ipaddress.ip_address(p[1].split('%')[0])
+    if ip.version==4 and ip.is_global:return str(ip),53
+ except (OSError,ValueError):pass
+ return '1.1.1.1',53
+async def udpgw(u,r,w):
+ loop=a.get_running_loop();conns={};out=a.Queue()
+ class P(a.DatagramProtocol):
+  def __init__(s,cid,c):s.cid,s.c=cid,c
+  def datagram_received(s,d,addr):
+   if addr[0]==s.c['real'][0]:out.put_nowait((s.cid,d))
+  def error_received(s,e):pass
+ async def reader():
+  while True:
+   n=int.from_bytes(await r.readexactly(2),'little')
+   pkt=await r.readexactly(n)
+   if n<3:continue
+   flags=pkt[0];cid=int.from_bytes(pkt[1:3],'little')
+   if flags&1:continue
+   v6=bool(flags&8);size=18 if v6 else 6
+   if n<3+size:continue
+   try:dst=ipaddress.ip_address(pkt[3:1+size])
+   except ValueError:continue
+   port=int.from_bytes(pkt[3+size-2:3+size],'big');data=pkt[3+size:]
+   real=dnsgw() if flags&4 else (str(dst),port)
+   rip=ipaddress.ip_address(real[0])
+   if not 0<real[1]<=65535 or (not flags&4 and not allowed(rip)):continue
+   c=conns.get(cid)
+   if c and c['fam']!=rip.version:
+    c['tr'].close();del conns[cid];c=None
+   if not c:
+    if len(conns)>=64:
+     old=min(conns,key=lambda k:conns[k]['last']);conns.pop(old)['tr'].close()
+    c={'dst':(dst.packed,port,v6),'real':real,'fam':rip.version,'last':time.time()}
+    try:c['tr'],_=await loop.create_datagram_endpoint(lambda:P(cid,c),family=socket.AF_INET6 if rip.version==6 else socket.AF_INET)
+    except OSError:continue
+    conns[cid]=c
+   elif flags&2:c['dst']=(dst.packed,port,v6);c['real']=real
+   c['last']=time.time()
+   if debit(u,len(data))<len(data):return
+   with suppress(OSError):c['tr'].sendto(data,real)
+ async def pump():
+  while True:
+   try:cid,d=await a.wait_for(out.get(),15)
+   except a.TimeoutError:
+    for k,c in list(conns.items()):
+     if time.time()-c['last']>60:c['tr'].close();del conns[k]
+    continue
+   c=conns.get(cid)
+   if not c:continue
+   packed,port,v6=c['dst']
+   pkt=bytes([8 if v6 else 0])+cid.to_bytes(2,'little')+packed+port.to_bytes(2,'big')+d
+   if len(pkt)>65535 or debit(u,len(d))<len(d):continue
+   c['last']=time.time()
+   await send(w,len(pkt).to_bytes(2,'little')+pkt)
+ try:await both(reader(),pump())
+ finally:
+  for c in conns.values():c['tr'].close()
+async def udp_tunnel(u,r,w):
+ try:
+  if not valid(u):return
+  active[w]=u
+  await udpgw(u,r,w)
+ except (EOFError,OSError,ValueError,asyncssh.Error):pass
+ finally:
+  active.pop(w,None);w.close()
 async def tunnel(u,host,port,r,w,vl=False):
  remote=None
  try:
@@ -235,6 +308,9 @@ class SSH(asyncssh.SSHServer):
   return False
  def auth_completed(self):active[self.c]=self.u
  def connection_requested(self,host,port,*args):
+  if port in UDPGW and host in ('127.0.0.1','localhost'):
+   async def handle(r,w):await udp_tunnel(self.u,r,w)
+   return handle if valid(self.u) else False
   async def handle(r,w):await tunnel(self.u,host,port,r,w)
   return handle if valid(self.u) else False
 class BinaryWS:
@@ -346,64 +422,92 @@ async def socks(r,w,ver):
   if addr[:3]==bytes(3) and addr[3]:await r.readuntil(b'\0')
   await send(w,b'\0Z\0\x16\x7f\0\0\1')
  return None,b'',None
-async def negotiate(r,w):
- buf=await r.readexactly(1)
- if buf[0] in (4,5):return await socks(r,w,buf[0])
+async def readblock(r,buf):
  while len(buf)<32768:
-  try:
-   if LAST.search(buf) and buf.strip():
-    b=await a.wait_for(r.read(4096),1.5)
-   else:b=await r.read(4096)
-  except a.TimeoutError:
-   b=b'\n'
-  if not b:raise EOFError
-  buf=LEAD.sub(b'',buf+b,count=1)
-  if buf.startswith(b'SSH-'):return None,buf,None
+  buf=LEAD.sub(b'',buf,count=1)
+  if buf.startswith(b'SSH-'):return None,buf
   m=END.search(buf)
   if b'SSH-' in buf:
    early=BANNER.search(buf)
    if early and (not m or early.start()<m.start()):m=early
-  if not m:continue
-  if m.end()>32768:raise ValueError
-  header=re.sub(NL,b'\n',buf[:m.start()],flags=re.I)
-  if not header or b'\0' in header:raise ValueError
-  rest=buf[m.end():]
-  fields={}
-  for line in header.splitlines():
-   k,sep,v=line.partition(b':')
-   if sep:
-    k=k.lower().strip()
-    if k in (b'upgrade',b'connection',b'sec-websocket-protocol') and k in fields:
-     fields[k]+=b', '+v.strip()
-    else:fields[k]=v.strip()
-  key=fields.get(b'sec-websocket-key')
-  ws=proto=None
-  upgrade=fields.get(b'upgrade',b'').lower()
-  if key or b'websocket' in upgrade or (not upgrade and b'upgrade' in fields.get(b'connection',b'').lower()):
-   answer=b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
-   if key:
-    if len(base64.b64decode(key,validate=True))!=16:raise ValueError
-    ws=Connection(ConnectionType.SERVER)
-    answer+=b'Sec-WebSocket-Accept: '+base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())+b'\r\n'
-    for val in fields.get(b'sec-websocket-protocol',b'').split(b','):
-     if val.strip() in (b'binary',b'ssh',b'base64'):
-      proto=val.strip();answer+=b'Sec-WebSocket-Protocol: '+proto+b'\r\n';break
-   await send(w,answer+b'\r\n')
-  elif upgrade in (b'ssh',b'ssh/2.0'):
-   await send(w,b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SSH/2.0\r\n\r\n')
-  else:
-   version=b'HTTP/1.0' if header.splitlines()[0].rstrip().upper().endswith(b'HTTP/1.0') else b'HTTP/1.1'
-   await send(w,version+b' 200 Connection Established\r\n\r\n')
-  return ws,rest,proto
+  if m:
+   header=re.sub(NL,b'\n',buf[:m.start()],flags=re.I)
+   if not header or b'\0' in header:raise ValueError
+   return header,buf[m.end():]
+  try:
+   b=await a.wait_for(r.read(4096),1.5 if buf.strip() else 10)
+  except a.TimeoutError:
+   if not buf.strip():raise
+   b=b'\n' if LAST.search(buf) else b'\n\n'
+  if not b:raise EOFError
+  buf+=b
  raise ValueError
+async def answer(w,header):
+ fields={}
+ for line in header.splitlines():
+  k,sep,v=line.partition(b':')
+  if sep:
+   k=k.lower().strip()
+   if k in (b'upgrade',b'connection',b'sec-websocket-protocol') and k in fields:
+    fields[k]+=b', '+v.strip()
+   else:fields[k]=v.strip()
+ key=fields.get(b'sec-websocket-key')
+ if key:
+  try:
+   if len(base64.b64decode(key,validate=True))!=16:key=None
+  except ValueError:key=None
+ ws=proto=None
+ upgrade=fields.get(b'upgrade',b'').lower()
+ if key or b'websocket' in upgrade or (not upgrade and b'upgrade' in fields.get(b'connection',b'').lower()):
+  out=b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+  if key:
+   ws=Connection(ConnectionType.SERVER)
+   out+=b'Sec-WebSocket-Accept: '+base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())+b'\r\n'
+   for val in fields.get(b'sec-websocket-protocol',b'').split(b','):
+    if val.strip() in (b'binary',b'ssh',b'base64'):
+     proto=val.strip();out+=b'Sec-WebSocket-Protocol: '+proto+b'\r\n';break
+  await send(w,out+b'\r\n')
+  return ws,proto,True
+ if upgrade in (b'ssh',b'ssh/2.0'):
+  await send(w,b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SSH/2.0\r\n\r\n')
+  return None,None,True
+ version=b'HTTP/1.0' if header.splitlines()[0].rstrip().upper().endswith(b'HTTP/1.0') else b'HTTP/1.1'
+ await send(w,version+b' 200 Connection Established\r\n\r\n')
+ return None,None,False
+async def negotiate(r,w):
+ buf=await r.readexactly(1)
+ if buf[0] in (4,5):return await socks(r,w,buf[0])
+ for _ in range(8):
+  header,rest=await readblock(r,buf)
+  if header is None:return None,rest,None
+  ws,proto,final=await answer(w,header)
+  if final:return ws,rest,proto
+  if rest:buf=rest
+  else:
+   try:buf=await a.wait_for(r.read(4096),0.7)
+   except a.TimeoutError:return None,b'',None
+   if not buf:raise EOFError
+ raise ValueError
+async def strip_http(r,upstream,buf):
+ while True:
+  buf=LEAD.sub(b'',buf,count=1)
+  if buf.startswith(b'SSH-'):
+   await send(upstream,buf);return True
+  m=END.search(buf)
+  if m and buf[:1].isalpha():buf=buf[m.end():];continue
+  if len(buf)>32768:raise ValueError
+  b=await r.read(4096)
+  if not b:return False
+  buf+=b
 async def front(r,w,tls=False):
  upstream=None
  try:
   ws,rest,proto=(None,b'',None) if tls else await a.wait_for(negotiate(r,w),10)
   rr,upstream=await a.open_connection('127.0.0.1',conf['ssh'][0])
   if not ws:
-   if rest:await send(upstream,rest)
-   await both(copy(r,upstream),copy(rr,w))
+   async def up():
+    if await strip_http(r,upstream,rest):await copy(r,upstream)
+   await both(up(),copy(rr,w))
    return
   async def incoming():
    data=rest or await r.read(65536)
@@ -508,6 +612,13 @@ def dnsinfo(c='38;5;39'):
  bar(ink('Puerto SSH'.ljust(15),'37')+ink(f"{conf['ssh'][0]} (el que usa el túnel DNS)",'1;97'),c)
  bar(ink('Clave pública','37'),c)
  print('   '+ink(key,'1;93'))
+def localip():
+ try:
+  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as x:
+   x.connect(('8.8.8.8',80));mine=x.getsockname()[0]
+  if mine in conf['local']:return ipaddress.ip_address(mine)
+ except OSError:pass
+ return next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None) or ipaddress.ip_address(conf['local'][0])
 def ports():
  head('DATOS DE CONEXIÓN')
  line('Servidor',address() or 'consulta tu proveedor','1;96')
@@ -515,6 +626,7 @@ def ports():
  for k,n in [('ssh','SSH'),('proxy','Payload'),('tls','TLS'),('vless','VLESS')]:
   line(n,str(conf[k][-1]),'1;92')
  bar(ink('VLESS: cualquier ruta WS, Host y SNI vale','90'))
+ bar();line('UDPGW','127.0.0.1:7300 (va dentro del SSH)','1;92')
  bar();dnsinfo()
  foot()
 def dnsenv():
@@ -626,7 +738,7 @@ def applydns(ip,port,domain,ns_host):
    else:path.unlink(missing_ok=True)
    if running:ctl('start','nvdns')
 def dns():
- ip=next((ipaddress.ip_address(x) for x in conf['local'] if ':' not in x),None) or ipaddress.ip_address(conf['local'][0])
+ ip=localip()
  port=conf.get('udp',53) if ip.version==4 else 53
  zone=dnsenv().get('ZONE')
  if zone and ctl('is-active','--quiet','nvdns'):
@@ -665,6 +777,32 @@ def dns():
  head('SLOWDNS FUNCIONANDO','1;92')
  dnsinfo('1;92')
  foot('1;92')
+def dnsdiag():
+ env=dnsenv();zone=env.get('ZONE');listen=env.get('LISTEN','')
+ def row(good,text):
+  (ok if good else bad)(text);return good
+ head('DIAGNÓSTICO SLOWDNS')
+ foot()
+ row(bool(zone),'Dominio: '+(zone or 'sin configurar (opción 4)'))
+ act=ctl('is-active','--quiet','nvdns')
+ row(act,'Servicio nvdns '+('activo' if act else 'PARADO'))
+ port=int(listen.rsplit(':',1)[-1]) if listen else 0
+ bound=False
+ for f in ('/proc/net/udp','/proc/net/udp6'):
+  try:bound=bound or any(int(l.split()[1].split(':')[1],16)==port for l in open(f).read().splitlines()[1:])
+  except (OSError,IndexError,ValueError):pass
+ row(bound and port>0,f'Puerto UDP {port} abierto por el servicio')
+ try:
+  with socket.create_connection(('127.0.0.2',conf['ssh'][0]),5) as x:banner=x.recv(64)
+  row(banner.startswith(b'SSH-'),f"SSH interno 127.0.0.2:{conf['ssh'][0]} responde")
+ except OSError:row(False,f"SSH interno 127.0.0.2:{conf['ssh'][0]} NO responde")
+ try:key=(base/'dns.pub').read_text().strip();row(len(key)==64,'Clave pública de 64 caracteres: '+key[:12]+'…'+key[-6:])
+ except OSError:row(False,'Falta dns.pub')
+ try:log=sp.run(['journalctl','-u','nvdns','-n','12','--no-pager','-o','cat'],capture_output=True,text=True).stdout.strip()
+ except OSError:log=''
+ print('\n  '+ink('Últimas líneas del registro DNS:','1;96'));print(log or '  (vacío)')
+ warn('Conecta desde el móvil y mira en vivo: journalctl -fu nvdns')
+ warn('Si al conectar no sale ninguna línea nueva, la consulta no llega al VPS')
 def updates():
  import tempfile,urllib.request
  url='https://raw.githubusercontent.com/marcoselmoreno563-stack/VPS/main/install.sh'
@@ -878,9 +1016,9 @@ def accounts():
   else:bad('Número fuera de la lista');pause()
 def action(k):
  clear()
- return {'1':newaccount,'2':accounts,'3':ports,'4':dns,'5':updates}[k]()
-options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Datos de conexión','4':'SlowDNS','5':'Actualizar','0':'Salir'}
-hints={'1':'usuario, GB y días','2':'editar, suspender, borrar','3':'IP, puertos y enlaces','4':'dominio NS y clave','5':'buscar versión nueva'}
+ return {'1':newaccount,'2':accounts,'3':ports,'4':dns,'5':dnsdiag,'6':updates}[k]()
+options={'1':'Crear cuenta','2':'Gestionar cuentas','3':'Datos de conexión','4':'SlowDNS','5':'Diagnóstico DNS','6':'Actualizar','0':'Salir'}
+hints={'1':'usuario, GB y días','2':'editar, suspender, borrar','3':'IP, puertos y enlaces','4':'dominio NS y clave','5':'qué falla en SlowDNS','6':'buscar versión nueva'}
 def render():
  clear()
  purge()
@@ -908,10 +1046,10 @@ if __name__=='__main__':
  while True:
   try:
    render()
-   k=input(ink('  ▸ ','1;96')+ink('Opción [0–5]  ','1;97')).strip()
+   k=input(ink('  ▸ ','1;96')+ink('Opción [0–6]  ','1;97')).strip()
    if not k:continue
    if k=='0':break
-   if k not in options:bad('Elige un número del 0 al 5')
+   if k not in options:bad('Elige un número del 0 al 6')
    elif action(k) is False:continue
   except (EOFError,KeyboardInterrupt):break
   except Exception as e:bad('No se pudo completar: '+str(e))
@@ -1023,7 +1161,6 @@ UNIT
  else
  echo 'EnvironmentFile=/opt/nvmenu/dns.env' >>"$u"
  echo 'ExecStart=/opt/nvmenu/dns -udp ${LISTEN} -privkey-file /opt/nvmenu/dns.key ${ZONE} 127.0.0.2:'"$sshport" >>"$u"
- echo 'StandardError=null' >>"$u"
  fi
  printf '[Install]\nWantedBy=multi-user.target\n' >>"$u"
 done

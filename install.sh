@@ -441,13 +441,13 @@ def address():
 def ports():
  title('Conexiones  /  TCP')
  line('Servidor',address() or 'Consulta la IP pública en tu proveedor')
- for k,n in [('ssh','SSH de cuentas'),('proxy','Payload TCP'),('tls','SSH con TLS'),('vless','VLESS TCP y WSS')]:
+ for k,n in [('ssh','SSH directo'),('proxy','SSH proxy payload'),('tls','SSH TLS'),('vless','VLESS TCP/WSS')]:
   ports=conf[k]
   line(n,ink(ports[-1],'1;32')+(f'   (local {ports[0]})' if len(ports)>1 else ''))
  print('  SSH del panel de este VPS NAT: 188.165.238.212:421')
- print('  Servidor SSH de clientes:',address(),conf['ssh'][-1])
- print('  Proxy para payload:',address(),conf['proxy'][-1])
- print('  TLS:',address(),conf['tls'][-1])
+ print('  SSH directo:',address(),conf['ssh'][-1])
+ print('  SSH proxy payload:',address(),conf['proxy'][-1])
+ print('  SSH TLS:',address(),conf['tls'][-1])
  print('  En NAT usa los puertos públicos mostrados, no los locales.')
  print('  VLESS con TLS · TCP o WebSocket /vless · sin flow')
  title('Servicios')
@@ -457,7 +457,7 @@ def ports():
   for x in (base/'dns.env').read_text().splitlines():print('  '+x)
   print('  Clave pública:',(base/'dns.pub').read_text().strip())
  else:line('DNSTT','Sin configurar · opción 4')
- if conf.get('udp'):line('UDP directo NAT',conf['udp'])
+ if conf.get('udp'):line('DNSTT UDP',str(address())+':'+str(conf['udp']))
  title('Identidad del servidor')
  print('  Huella del certificado TLS',flush=True)
  sp.run(['openssl','x509','-in',str(base/'tls.crt'),'-noout','-subject','-dates','-fingerprint','-sha256'])

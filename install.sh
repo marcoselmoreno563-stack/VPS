@@ -16,7 +16,7 @@ compile(g,'gateway.py','exec')
 m=s.split("\ncat > menu.py <<'PY'\n",1)[1].split("\nPY\n",1)[0]
 compile(m,'menu.py','exec')
 for filename,body,known in [
- ('gateway.py',g,{'7f4ecf8dbac377a93e1c0df3fee92fa3039a05ce0ae721057ea4c0c10603cdc3','c492d8f6a5e7c89dcfc21df5092cd1da7eb69f5188c9982f6424973f0f6bc9d9','51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479'}),
+ ('gateway.py',g,{'7f4ecf8dbac377a93e1c0df3fee92fa3039a05ce0ae721057ea4c0c10603cdc3','c492d8f6a5e7c89dcfc21df5092cd1da7eb69f5188c9982f6424973f0f6bc9d9','51088a92d537d946912b9f55f7c4983a73b7571bff6326d947bbb4cd12f43048','db5ff19f7e04640b40f9bcc12c421580753794cb375a469a3f4edf70df3a9479','3bdc7253f250670cce6dc17f118180ab7aa1d6d400650dd2cebe250a193286d8'}),
  ('menu.py',m,{'1972edb09b02dcaa3fda61a80e72b1dfb6aa36d1c71f84690b32f07fb5612bd0','8983e09e869b53e7ffc8ae079fa9c54298aff31cf1b71108d2eaa0c22f7bf392','41935aae27bd391dc07fd7233fd5dccaf9fcf9a8327fe7ca1bf49fc3ea20ac72'})]:
  import hashlib
  old=(pathlib.Path('/opt/nvmenu')/filename).read_text()

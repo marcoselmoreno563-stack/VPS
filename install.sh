@@ -601,6 +601,15 @@ def pause():
  if sys.stdin.isatty():input(ink('\n  Pulsa Enter para continuar… ','90'))
 def address():
  return conf.get('public') or next((x for x in conf['local'] if ipaddress.ip_address(x).is_global and ':' not in x),'')
+def udpport():
+ if conf.get('udp'):return int(conf['udp'])
+ try:p=int(dnsenv().get('LISTEN','').rsplit(':',1)[-1])
+ except ValueError:return 53
+ if p!=53:
+  try:
+   f=base/'config.json';d=json.loads(f.read_text());d['udp']=p;f.write_text(json.dumps(d));conf['udp']=p
+  except OSError:pass
+ return p
 def dnsinfo(c='38;5;39'):
  env=dnsenv();zone=env.get('ZONE')
  try:key=(base/'dns.pub').read_text().strip()
@@ -608,7 +617,7 @@ def dnsinfo(c='38;5;39'):
  bar(ink('SLOWDNS','1;96'),c)
  bar(ink('NS'.ljust(15),'37')+ink(zone or 'sin configurar (opción 4 del menú)','1;97' if zone else '1;93'),c)
  bar(ink('Resolver'.ljust(15),'37')+ink('8.8.8.8:53  o  1.1.1.1:53','1;92'),c)
- bar(ink('Puerto del DNS'.ljust(15),'37')+ink('53 UDP (siempre el 53)','1;92'),c)
+ bar(ink('Puerto del DNS'.ljust(15),'37')+ink('53 UDP' if udpport()==53 else f"53 UDP externo → {udpport()} en el VPS",'1;92'),c)
  bar(ink('Puerto SSH'.ljust(15),'37')+ink(f"{conf['ssh'][0]} (el que usa el túnel DNS)",'1;97'),c)
  bar(ink('Clave pública','37'),c)
  print('   '+ink(key,'1;93'))
@@ -717,6 +726,7 @@ def applydns(ip,port,domain,ns_host):
    bad('La consulta de prueba NO llegó a este VPS')
    warn(f'Revisa el NS: {domain} → {ns_host}')
    warn(f'Abre el puerto UDP {port} en el firewall del proveedor')
+   if port!=53:warn(f'VPS NAT: el UDP 53 externo debe reenviarse al {port} interno')
    warn('Si acabas de crear los registros, espera unos minutos')
    return False
   ok('Registro NS correcto: la consulta llegó al VPS')
@@ -739,7 +749,7 @@ def applydns(ip,port,domain,ns_host):
    if running:ctl('start','nvdns')
 def dns():
  ip=localip()
- port=conf.get('udp',53) if ip.version==4 else 53
+ port=udpport() if ip.version==4 else 53
  zone=dnsenv().get('ZONE')
  if zone and ctl('is-active','--quiet','nvdns'):
   head('SLOWDNS FUNCIONANDO','1;92')
@@ -1067,6 +1077,7 @@ if os.getenv('PUBLIC_IP'):
 if os.getenv('NAT_UDP'):
  c['udp']=int(os.environ['NAT_UDP'])
  if not 1<=c['udp']<=65535:raise ValueError('UDP no válido')
+
 if len(os.getenv('NAT_PORTS','').split()) not in (0,4):raise ValueError('Se requieren cuatro puertos NAT')
 used=set()
 def free(p):
